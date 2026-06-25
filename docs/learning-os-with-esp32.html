@@ -80,7 +80,7 @@
     <li><a class="done" href="#ch2">Meet the Hardware: ESP32-C3 &amp; RISC-V</a></li>
     <li><a class="done" href="#ch3">From Source to Silicon: Compiler, Assembler, Linker</a></li>
     <li><a class="done" href="#ch4">Booting: Power-On to First Instruction</a></li>
-    <li><a class="soon">The Linker Script &amp; the Memory Map</a></li>
+    <li><a class="done" href="#ch5">The Linker Script &amp; the Memory Map</a></li>
     <li><a class="soon">Assembly &amp; the Boot Code</a></li>
     <li><a class="soon">Talking to Hardware: MMIO &amp; Drivers</a></li>
     <li><a class="soon">Interrupts &amp; Exceptions</a></li>
@@ -836,6 +836,446 @@
   list” this chapter kept referring to, written by us.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 4 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch5">
+  <div class="kicker">Chapter 5</div>
+  <h2>The Linker Script &amp; the Memory Map</h2>
+
+  <p>Chapter 4 left us with a question: when our program is loaded, <em>where does each
+  piece go in memory?</em> On a big computer the operating system decides that. But our
+  chip has no operating system yet — we're building it. And since the ESP32-C3 has no
+  MMU (Chapter 2), there's no hardware doing memory translation either. So the job falls
+  to us. The file where we write those decisions is the <strong>linker script</strong>,
+  and this chapter is all about it.</p>
+
+  <div class="box note">
+    <span class="tag">The big idea of this chapter</span>
+    With no operating system and no MMU, <strong>we</strong> are the memory manager. The
+    linker script is where we tell the linker exactly where to put our program's code and
+    data in the chip's memory.
+  </div>
+
+  <h3>First: what's a memory map?</h3>
+
+  <p>Here's a subtle but important point. To the CPU, <strong>an address is just a
+  number</strong>. The number <code>0x40380000</code> carries no meaning on its own. So
+  what makes one address mean “RAM” and another mean “a device”?</p>
+
+  <p>The answer is the chip's hardware. Inside the chip, the wiring that carries memory
+  requests around is called the <strong>bus</strong> (picture it as the chip's internal
+  road network). When the CPU asks to read or write an address, the bus looks at
+  <em>which range the number falls into</em> and routes the request to the right
+  destination:</p>
+
+  <pre><code>  CPU asks for address ...
+     0x3FCA0000  ──▶  RAM  (data side)
+     0x40380000  ──▶  RAM  (code side)
+     0x42000000  ──▶  Flash
+     0x60000000  ──▶  Device control panels (MMIO)</code></pre>
+
+  <p>That built-in set of “which range goes where” rules <em>is</em> the
+  <strong>memory map</strong>. We don't choose it — the chip's designers fixed it in
+  hardware — but we must <strong>know</strong> it, because our linker script has to place
+  code and data at addresses that actually land in RAM. Here's the ESP32-C3's map in a
+  little more detail:</p>
+
+  <table>
+    <tr><th>Address region</th><th>What it is</th></tr>
+    <tr><td>around <code>0x4038_0000</code></td><td>RAM, used to hold <strong>code</strong></td></tr>
+    <tr><td>around <code>0x3FCA_0000</code></td><td>RAM, used to hold <strong>data</strong></td></tr>
+    <tr><td>around <code>0x4200_0000</code></td><td>Flash (stored program)</td></tr>
+    <tr><td>around <code>0x6000_0000</code></td><td>Device control panels (MMIO)</td></tr>
+  </table>
+
+  <h3>The pieces of a program: “sections”</h3>
+
+  <p>A program isn't one uniform blob — and there's a good reason it gets split up.
+  Different bytes in a program have different <em>needs</em>, and you can work out a
+  byte's needs with two simple questions:</p>
+
+  <ul>
+    <li><strong>Does it ever change while the program runs?</strong> Instructions and
+    constants never do; variables do.</li>
+    <li><strong>Does it have a starting value worth saving?</strong> A variable set to
+    <code>5</code> does; a variable that merely starts at <code>0</code> doesn't.</li>
+  </ul>
+
+  <p>Those answers decide <em>where</em> a byte should live (in read-only flash, or in
+  writable RAM) and <em>how</em> it should be prepared at boot. So the tools sort bytes
+  that share the same answers into groups, and give each group a standard name — a
+  <strong>section</strong>. Four show up constantly:</p>
+
+  <table>
+    <tr><th>Section</th><th>Holds</th><th>Example</th></tr>
+    <tr><td><code>.text</code></td><td>the actual <strong>instructions</strong> (code)</td><td>your compiled functions</td></tr>
+    <tr><td><code>.rodata</code></td><td><strong>read-only data</strong> — constants</td><td>a fixed text message</td></tr>
+    <tr><td><code>.data</code></td><td>variables that start with a <strong>set value</strong></td><td><code>count = 5;</code></td></tr>
+    <tr><td><code>.bss</code></td><td>variables that start at <strong>zero</strong></td><td><code>total;</code> (starts 0)</td></tr>
+  </table>
+
+  <p>Sorting bytes this way is what lets the system handle each kind correctly. The
+  writable groups (<code>.data</code>, <code>.bss</code>) must end up in RAM, because RAM
+  is what can be changed. The read-only groups (<code>.text</code>, <code>.rodata</code>)
+  never change, so they have more freedom: they can be left in flash and run from there,
+  <em>or</em> copied into RAM and run from there. (“Read-only” describes how the bytes
+  <em>behave</em> — they don't change — not where they live.) Our learning OS copies
+  everything into RAM and runs from there, so even our code and constants will live in
+  RAM. And the two writable groups are prepared differently at startup — as the next note
+  begins to show.</p>
+
+  <div class="box note">
+    <span class="tag">A neat trick: <code>.bss</code> takes no space in the image</span>
+    If a variable starts at zero, there's no point storing thousands of zero-bytes in
+    your program file — that would just be storing zeros. Instead the program records
+    “I need this much zeroed space,” and the startup code fills it with zeros at boot. So
+    <code>.bss</code> uses RAM but adds <strong>nothing</strong> to the stored image.
+    (The startup code that does the zeroing is in Chapter 6.)
+  </div>
+
+  <h3>The linker script: a small language with one job</h3>
+
+  <p>From Chapter 3, the <strong>linker</strong> is the tool that places everything at
+  real addresses. The <strong>linker script</strong> is how we give it instructions. It's
+  written in its own little language — <em>not</em> C, <em>not</em> assembly — used only
+  for this purpose. It has C-style comments (<code>/* like this */</code>) and a small set
+  of keywords. Here's every one you'll see in our script, gathered in one place; we'll
+  then meet each in context. The first three give the file its <em>shape</em>; the rest
+  are <em>helpers</em> used inside.</p>
+
+  <table>
+    <tr><th>Keyword / helper</th><th>What it does</th></tr>
+    <tr><td><code>ENTRY</code></td><td>which instruction to start at (the entry point from Chapter 4)</td></tr>
+    <tr><td><code>MEMORY</code></td><td>describe the regions of memory that exist</td></tr>
+    <tr><td><code>SECTIONS</code></td><td>place the program's sections into those regions</td></tr>
+    <tr><td><code>*( … )</code></td><td>gather matching input sections from every file (e.g. <code>*(.text*)</code>)</td></tr>
+    <tr><td><code>KEEP( … )</code></td><td>include a section even if it looks unused — don't discard it</td></tr>
+    <tr><td><code>.</code> (a dot)</td><td>the “location counter” — the current address as things are placed</td></tr>
+    <tr><td><code>ALIGN(n)</code></td><td>round the current address up to the next multiple of <code>n</code></td></tr>
+    <tr><td><code>(NOLOAD)</code></td><td>reserve space in RAM, but store nothing for it in the image</td></tr>
+    <tr><td><code>ORIGIN</code> / <code>LENGTH</code></td><td>the start address / the size of a region</td></tr>
+    <tr><td><code>LOADADDR(s)</code></td><td>the address where a section is stored (its “load address”)</td></tr>
+    <tr><td><code>PROVIDE(x = …)</code></td><td>define a symbol <code>x</code>, but only if nothing else already did</td></tr>
+  </table>
+
+  <h3>The complete linker script</h3>
+
+  <p>Here is the <strong>complete</strong> linker script, comments and all. It looks
+  dense at first glance, but every line belongs to one of the parts we walk through right
+  afterward. Skim it now; it will make full sense by the end of the chapter.</p>
+
+  <pre><code>/*
+ * ld/ember.ld — linker script for the ESP32-C3 (RAM-resident image).
+ *
+ * The linker script IS our memory manager: with no MMU, it decides exactly
+ * where every byte of code and data physically lives.
+ *
+ * The chip's RAM is reachable through two address ranges ("two doors"):
+ *     instruction door (IRAM):  0x40380000 .. 0x403E0000
+ *     data        door (DRAM):  0x3FC80000 .. 0x3FCE0000
+ * They are two ways into the SAME memory, so we keep code in one half and
+ * data in the other so they never overlap. (Explained at the end of the chapter.)
+ */
+
+ENTRY(_start)
+
+MEMORY
+{
+  iram (rx) : ORIGIN = 0x40380000, LENGTH = 0x20000  /* 128 KB: code       */
+  dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x20000  /* 128 KB: data+stack */
+}
+
+SECTIONS
+{
+  /* Executable code. .text.boot (our _start) is forced first. */
+  .text :
+  {
+    KEEP(*(.text.boot))
+    *(.text .text.*)
+  } &gt; iram
+
+  /* Read-only constants. */
+  .rodata :
+  {
+    *(.rodata .rodata.*)
+    *(.srodata .srodata.*)
+  } &gt; dram
+
+  /* Variables with a starting value. */
+  .data :
+  {
+    . = ALIGN(4);
+    _data_start = .;
+    *(.sdata .sdata.*)
+    *(.data .data.*)
+    . = ALIGN(4);
+    _data_end = .;
+  } &gt; dram
+  _data_lma = LOADADDR(.data);
+
+  /* Variables that start at zero. NOLOAD: reserve RAM, store nothing. */
+  .bss (NOLOAD) :
+  {
+    . = ALIGN(4);
+    _bss_start = .;
+    *(.sbss .sbss.*)
+    *(.bss .bss.*)
+    *(COMMON)
+    . = ALIGN(4);
+    _bss_end = .;
+  } &gt; dram
+
+  /* The stack sits at the top of the data region and grows downward. */
+  . = ALIGN(16);
+  _stack_top = ORIGIN(dram) + LENGTH(dram);
+
+  /* A helper for fast global-variable access (used in Chapter 6). */
+  PROVIDE(__global_pointer$ = _data_start + 0x800);
+}</code></pre>
+
+  <p>Now let's take it apart, piece by piece — you've already met most of these ideas.</p>
+
+  <h3><code>ENTRY</code> and <code>MEMORY</code></h3>
+
+  <p>The file starts by naming the entry point and describing the memory we have to work
+  with:</p>
+
+  <pre><code>ENTRY(_start)
+
+MEMORY {
+  iram (rx) : ORIGIN = 0x40380000, LENGTH = 0x20000
+  dram (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x20000
+}</code></pre>
+
+  <p>Reading that:</p>
+  <ul>
+    <li><code>ENTRY(_start)</code> — “begin running at the place named <code>_start</code>.”
+    (<code>_start</code> will be the first line of our startup code in Chapter 6.)</li>
+    <li><code>iram</code> and <code>dram</code> — names <em>we invented</em> for two
+    regions: <code>iram</code> is the “instruction” door into RAM (where code goes),
+    <code>dram</code> is the “data” door (where data goes). More on the two doors at the
+    end of the chapter.</li>
+    <li><code>(rx)</code> / <code>(rw)</code> — permissions: <code>r</code>=read,
+    <code>w</code>=write, <code>x</code>=execute. Code is read+execute; data is
+    read+write.</li>
+    <li><code>ORIGIN</code> — the starting address of the region.</li>
+    <li><code>LENGTH</code> — how big it is. <code>0x20000</code> (in hex) is 131072,
+    i.e. 128 kilobytes.</li>
+  </ul>
+
+  <p>So we've told the linker: “there's a region for code at this address, and a region
+  for data at that address.” These are real addresses on the chip, taken from the memory
+  map above.</p>
+
+  <h3><code>SECTIONS</code>: putting each piece in its place</h3>
+
+  <p>Each entry inside <code>SECTIONS</code> builds one output section, fills it with
+  matching pieces gathered from all our files, and drops it into a region. Take the code,
+  <code>.text</code>:</p>
+
+  <pre><code>.text :
+{
+  KEEP(*(.text.boot))
+  *(.text .text.*)
+} &gt; iram</code></pre>
+
+  <p>Unpacking it:</p>
+  <ul>
+    <li><code>*(.text .text.*)</code> is a <strong>pattern</strong>. The <code>*</code>
+    means “from every file,” and the rest names the sections to grab — here, every
+    section called <code>.text</code> or starting with <code>.text.</code>. So this
+    gathers all the code from all our files into one place.</li>
+    <li><code>KEEP(*(.text.boot))</code> pulls in a special little section called
+    <code>.text.boot</code> <em>first</em>. We'll put our very first instruction
+    (<code>_start</code>) into <code>.text.boot</code> in Chapter 6, so listing it first
+    guarantees it sits at the very start — exactly where the entry point should be. And
+    <code>KEEP</code> means “never discard this, even if it looks unused”: nothing in our
+    code <em>calls</em> <code>_start</code> (the ROM jumps to it), so without
+    <code>KEEP</code> the linker's unused-code remover might throw it away.</li>
+    <li><code>&gt; iram</code> places the result in the <code>iram</code> region, so all
+    our instructions land at <code>0x40380000</code>.</li>
+  </ul>
+
+  <p>The other sections follow the same shape: <code>.rodata</code>, <code>.data</code>,
+  and <code>.bss</code> each gather their matching pieces and go into <code>dram</code>.
+  (You'll also notice patterns like <code>.srodata</code> and <code>.sdata</code> — these
+  are just “small” variants the compiler uses for tiny constants and variables; treat
+  them as part of the same family.)</p>
+
+  <h3>The location counter: a cursor called <code>.</code></h3>
+
+  <p>As the linker lays bytes down, it keeps track of “the address I'm currently at.”
+  That running position has a name: a single dot, <code>.</code>, called the
+  <strong>location counter</strong>. It automatically moves forward as things are placed,
+  and we're allowed to read it. That ability leads to the most useful trick in the whole
+  file.</p>
+
+  <p>You'll also see lines like <code>. = ALIGN(4);</code> in the script. <code>ALIGN(4)</code>
+  nudges the location counter forward to the next multiple of 4. Why bother? The CPU reads
+  32-bit values (4 bytes) most happily when they sit on 4-byte boundaries, so we line
+  things up neatly before placing them. (The <code>ALIGN(16)</code> near the end does the
+  same thing, rounding to 16, for the stack.)</p>
+
+  <h3>Symbols: the bridge between the script and our code</h3>
+
+  <p>Here's the payoff. In the linker script we can create <strong>named labels for
+  addresses</strong> — called <strong>symbols</strong> — and our program can then use
+  those names. For example:</p>
+
+  <pre><code>.bss (NOLOAD) : {
+  _bss_start = .;     /* remember the address where .bss begins */
+  *(.bss .bss.*)
+  _bss_end   = .;     /* and where it ends                      */
+} &gt; dram</code></pre>
+
+  <p>By writing <code>_bss_start = .;</code> we define a symbol equal to the current
+  address. Now <code>_bss_start</code> and <code>_bss_end</code> mark exactly where the
+  zero-start variables live. Why does that matter? Because the startup code needs to know
+  that range so it can fill it with zeros. The script <em>places</em> things and
+  <em>names the boundaries</em>; the startup code <em>reads those names</em> to do its
+  work. (And the <code>(NOLOAD)</code> tag is the keyword for the trick we met earlier:
+  reserve this space in RAM, but store no bytes for it in the image.)</p>
+
+  <div class="box note">
+    <span class="tag">Remember this connection</span>
+    The linker script and the startup code are <strong>partners</strong>. The script
+    decides <em>where</em> everything is and labels the important spots (like
+    <code>_bss_start</code>, <code>_bss_end</code>, and the top of the stack). The startup
+    code (Chapter 6) uses those labels to set things up. Neither makes sense without the
+    other.
+  </div>
+
+  <h3>One subtlety: a thing can have two addresses</h3>
+
+  <p>Consider a variable that starts with a value, like <code>count = 5;</code>. The
+  value <code>5</code> has to be <em>stored</em> somewhere permanent so it survives a
+  power-off — that means flash. But the variable must <em>live</em> in RAM while running,
+  because RAM is what we can change. So this piece of data has <strong>two</strong>
+  addresses:</p>
+  <ul>
+    <li>where it's <strong>stored</strong> in the image (its “load address”), and</li>
+    <li>where it <strong>runs</strong> from once the program is going (its “run address”).</li>
+  </ul>
+
+  <p>At startup, the code copies it from the stored location to the run location. (You'll
+  often see these called <em>LMA</em> = load address and <em>VMA</em> = run address — just
+  names for “stored here, runs there.”) In our learning setup the program runs entirely
+  from RAM, so the two addresses happen to be the same and the copy does nothing — but
+  the machinery is there and becomes important the moment we use flash.</p>
+
+  <h3>The stack, and one helper symbol</h3>
+
+  <p>Two final lines define symbols our startup code will rely on. First, the stack:</p>
+
+  <pre><code>_stack_top = ORIGIN(dram) + LENGTH(dram);</code></pre>
+
+  <p>This sets <code>_stack_top</code> to the very top of the data region (its start plus
+  its length). The <strong>stack</strong> is a small scratch area every program needs —
+  we'll meet it properly in Chapter 6. On RISC-V it grows <em>downward</em>, from high
+  addresses toward low ones, so we point its top at the highest address in the region,
+  leaving room to grow down. (<code>ORIGIN(...)</code> and <code>LENGTH(...)</code> are
+  built-in helpers that simply read back the numbers we gave a region.)</p>
+
+  <pre><code>PROVIDE(__global_pointer$ = _data_start + 0x800);</code></pre>
+
+  <p>The last line defines <code>__global_pointer$</code>, the value of a register called
+  <code>gp</code>. Three short ideas explain it:</p>
+  <ul>
+    <li><strong>It doesn't reserve memory.</strong> <code>gp</code> is just a register
+    holding an address, so it can't “overlap” with anything — it's <em>meant</em> to point
+    into the data, and the variable living there is used normally. Think of a “you are
+    here” pin on a map: it marks a spot to measure from, it doesn't occupy a house.</li>
+    <li><strong>Why have it?</strong> A single instruction can only carry a tiny address
+    offset, so reaching a global normally takes two instructions. If <code>gp</code> sits
+    near the globals, any nearby one can be reached in <em>one</em> instruction, as “so
+    many bytes from <code>gp</code>.”</li>
+    <li><strong>Why <code>+ 0x800</code> (2048)?</strong> That reach is about ±2048 bytes —
+    a window of roughly 4 KB. Putting <code>gp</code> 2048 bytes into the data centers the
+    window so it covers the most variables. (Those are the “small”
+    <code>.sdata</code>/<code>.sbss</code> variables, placed here on purpose.)</li>
+  </ul>
+  <pre><code>             ┌──── reachable in ONE instruction (~4 KB window) ────┐
+_data_start                  gp = _data_start + 0x800        _data_start + 0x1000
+     │  (gp − 2048)                   │  (gp + 2047)                 │
+     ▼───────────────────────────────▼──────────────────────────────▼
+     [        variables below gp      ][      variables above gp      ]</code></pre>
+
+  <p>We'll see the actual instructions in Chapter 6. (<code>PROVIDE</code> just means
+  “define this only if nothing else already did.”)</p>
+
+  <h3>The ESP32-C3 wrinkle: RAM with two doors</h3>
+
+  <p>Back in Chapter 2 you may have noticed the same RAM listed at <em>two</em> different
+  addresses, and I promised an explanation. Here it is, gently:</p>
+
+  <p>The chip's RAM can be reached through two different address ranges — think of them as
+  two <strong>doors</strong> into the same room. One door is the one the CPU uses to
+  <em>fetch instructions</em> (the “code” addresses, around <code>0x4038_0000</code>); the
+  other is the one it uses to <em>read and write data</em> (the “data” addresses, around
+  <code>0x3FCA_0000</code>). Same physical memory inside — two ways in.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Imagine a room with a front door and a back door. They open into the <em>same</em>
+    room. If one person enters by the front to use the left half, and another by the back
+    to use the right half, fine — but if both try to use the <em>same</em> spot from
+    different doors, they collide. So we keep code in one half and data in the other, and
+    they never overlap.
+  </div>
+
+  <p>That's the only reason our two regions sit at those particular addresses: they're two
+  doors into the chip's RAM, and we deliberately point them at non-overlapping halves so
+  code and data can't clobber each other. Don't worry about the exact numbers — just hold
+  the picture of “same memory, two doors, keep the halves separate.”</p>
+
+  <h3>How it all fits together</h3>
+
+  <p>Step back and see the whole role of this file:</p>
+  <ul>
+    <li>It's the <strong>“packing list”</strong> the loader from Chapter 4 follows to put
+    each piece at the right address.</li>
+    <li>It defines the <strong>entry point</strong> so the loader knows where to jump.</li>
+    <li>It creates <strong>symbols</strong> that our startup code (Chapter 6) uses to
+    finish setting up.</li>
+  </ul>
+
+  <hr>
+
+  <h3>Chapter 5 — Takeaways</h3>
+  <ul>
+    <li>With no OS and no MMU, <strong>we</strong> decide the memory layout — in the
+    <strong>linker script</strong>.</li>
+    <li>An <strong>address is just a number</strong>; the chip's bus routes it to RAM,
+    flash, or a device based on which range it falls into. That fixed routing <em>is</em>
+    the <strong>memory map</strong>.</li>
+    <li>A program splits into <strong>sections</strong>, grouped by two questions — does it
+    change while running? does it have a starting value worth saving? — giving
+    <code>.text</code> (code), <code>.rodata</code> (constants), <code>.data</code>
+    (set-value variables), and <code>.bss</code> (zero-start variables). <code>.bss</code>
+    costs RAM but no image space.</li>
+    <li>The linker script's three key commands: <code>ENTRY</code> (start point),
+    <code>MEMORY</code> (regions that exist), <code>SECTIONS</code> (place sections into
+    regions).</li>
+    <li>The <strong>location counter <code>.</code></strong> tracks the current address;
+    we use it to define <strong>symbols</strong> that name important spots.</li>
+    <li>Those symbols are the <strong>bridge</strong> to the startup code, which reads them
+    to do its job.</li>
+    <li>Small but important helpers: <code>KEEP</code> forces our first instruction to the
+    front and protects it from removal; <code>ALIGN</code> keeps values on tidy
+    boundaries; <code>_stack_top</code> points the stack at the top of RAM.</li>
+    <li>A value can have a <strong>stored address and a run address</strong>; startup
+    copies from one to the other.</li>
+    <li>On the ESP32-C3, RAM has <strong>two address “doors”</strong> (one for code, one
+    for data); we keep the halves separate so they don't collide.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 6: <strong>Assembly &amp; the Boot Code</strong>, where
+  we finally write <code>_start</code> — the first instructions of our OS — and use the
+  symbols from this chapter to turn a bare CPU into one that can run C.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 5 of 13 · a living book, written as we build.</p>
 </section>
 
 </div>
