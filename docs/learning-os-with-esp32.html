@@ -79,7 +79,7 @@
     <li><a class="done" href="#ch1">What Is an Operating System?</a></li>
     <li><a class="done" href="#ch2">Meet the Hardware: ESP32-C3 &amp; RISC-V</a></li>
     <li><a class="done" href="#ch3">From Source to Silicon: Compiler, Assembler, Linker</a></li>
-    <li><a class="soon">Booting: Power-On to First Instruction</a></li>
+    <li><a class="done" href="#ch4">Booting: Power-On to First Instruction</a></li>
     <li><a class="soon">The Linker Script &amp; the Memory Map</a></li>
     <li><a class="soon">Assembly &amp; the Boot Code</a></li>
     <li><a class="soon">Talking to Hardware: MMIO &amp; Drivers</a></li>
@@ -664,6 +664,178 @@
   finds our image and hands control to the very first instruction of our OS.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 3 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch4">
+  <div class="kicker">Chapter 4</div>
+  <h2>Booting: From Power-On to First Instruction</h2>
+
+  <p>In Chapter 3 we turned our program into something the chip can run. Now: how does
+  it actually <em>start</em> running? The moment power arrives, there's a surprisingly
+  tricky puzzle to solve. This chapter walks through it — the process called
+  <strong>booting</strong>.</p>
+
+  <h3>Where the word “boot” comes from</h3>
+
+  <p>“Boot” is short for <strong>bootstrapping</strong>, from the old joke about
+  “pulling yourself up by your own bootstraps” — doing something that seems impossible
+  because it has no starting point. Starting a computer is exactly that kind of puzzle,
+  as we'll see. The clever trick that solves it is why we call it booting.</p>
+
+  <h3>The chicken-and-egg problem at power-on</h3>
+
+  <p>Picture the instant power reaches the chip. From Chapter 2, recall two facts:</p>
+  <ul>
+    <li><strong>RAM is empty.</strong> It forgets everything when power is off, so at
+    power-on it holds nothing useful.</li>
+    <li><strong>A CPU only runs instructions.</strong> It can't do anything until there
+    are instructions somewhere for it to run.</li>
+  </ul>
+
+  <p>So here's the puzzle: to run a program, you first need a program to be loaded into
+  memory — but <em>loading a program is itself a job that requires running a program</em>.
+  Who loads the first one? It feels impossible, like needing a key that's locked inside
+  the very box the key opens.</p>
+
+  <h3>The first responder: the ROM bootloader</h3>
+
+  <p>The chip's designers solved this by burning a tiny program directly into the
+  silicon, permanently, at the factory. It's always there, even on a brand-new chip with
+  empty flash. This lives in a third kind of memory we haven't met yet:</p>
+
+  <table>
+    <tr><th>Memory</th><th>Can it be changed?</th><th>Keeps data without power?</th></tr>
+    <tr><td>RAM</td><td>Yes (constantly)</td><td>No</td></tr>
+    <tr><td>Flash</td><td>Yes (deliberately, to store your program)</td><td>Yes</td></tr>
+    <tr><td><strong>ROM</strong></td><td><strong>No</strong> — fixed at the factory</td><td>Yes</td></tr>
+  </table>
+
+  <p><strong>ROM</strong> stands for <em>Read-Only Memory</em>: memory you can read but
+  never change. The little program stored in it is called the <strong>ROM
+  bootloader</strong>. When power comes on, the CPU is wired to begin running this ROM
+  bootloader first — no matter what. It's the one program guaranteed to exist.</p>
+
+  <div class="box note">
+    <span class="tag">Key idea</span>
+    The <strong>ROM bootloader</strong> is the chip's permanent “first responder.” It's
+    burned into the silicon, can't be modified or erased, and always runs first at
+    power-on. Its whole purpose is to get <em>your</em> program running.
+  </div>
+
+  <h3>What the ROM bootloader does</h3>
+
+  <p>The ROM bootloader's job is small but essential. In plain terms, it:</p>
+  <ol>
+    <li><strong>Looks in flash</strong> for a program to run (your program, stored there
+    earlier).</li>
+    <li><strong>Loads it</strong> — copies the program's pieces from flash into RAM, each
+    piece to the right address.</li>
+    <li><strong>Jumps to it</strong> — tells the CPU “start running at the program's first
+    instruction.” From this moment on, <em>your</em> code is in control.</li>
+  </ol>
+
+  <p>That hand-off in step 3 is the exact moment our operating system begins.</p>
+
+  <h3>What “loading” really means</h3>
+
+  <p>Step 2 deserves a closer look, because “loading” is a word that sounds vague until
+  you see what it is: <strong>copying the right bytes to the right addresses</strong>.</p>
+
+  <p>Your stored program isn't just a blob — it's organized into pieces (the code, the
+  initial data, and so on, which we'll detail in Chapter 5). Each piece needs to end up
+  at a specific address in RAM so that, once running, everything can find everything
+  else. The loader copies each piece into place.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Loading is like moving from your <strong>notebook</strong> (flash) to your
+    <strong>whiteboard</strong> (RAM) before you start working — and not just dumping
+    everything in a pile, but copying each section to its proper spot on the board so you
+    can reach it while you work.
+  </div>
+
+  <h3>How does the loader know where things go? The image format</h3>
+
+  <p>For the loader to place each piece correctly, the program must come with a little
+  “packing list.” Remember from Chapter 3 that we repackage our finished program into a
+  simpler <strong>image</strong> for the chip — this is why. The image isn't only code;
+  it begins with a small <strong>header</strong> that tells the ROM bootloader:</p>
+  <ul>
+    <li>how many pieces there are,</li>
+    <li>which address each piece should be copied to, and</li>
+    <li>the <strong>entry point</strong> — the address of the very first instruction to
+    run after loading.</li>
+  </ul>
+
+  <div class="box note">
+    <span class="tag">Key term: entry point</span>
+    The <strong>entry point</strong> is the address where execution begins — the first
+    instruction of your program. The loader finishes copying, then jumps to the entry
+    point. Everything your OS does flows from that one starting instruction.
+  </div>
+
+  <h3>Right after the jump: a bare CPU</h3>
+
+  <p>Here's something beginners don't expect. The instant the ROM jumps to our entry
+  point, the CPU is in a <em>bare, unprepared</em> state. A lot of comforts that normal
+  programs assume simply don't exist yet — for example, the small scratch area called the
+  <strong>stack</strong> (we'll meet it properly in Chapter 6) hasn't been set up.</p>
+
+  <p>So the very first thing our program must do is <em>prepare its own environment</em>
+  before it can run ordinary code. That preparation is the <strong>startup code</strong>,
+  and writing it is the subject of Chapter 6. For now, just hold this picture: the ROM
+  hands us a bare machine, and our first job is to make it livable.</p>
+
+  <div class="box esp">
+    <span class="tag">Looking ahead to Ember</span>
+    On the ESP32-C3, the ROM bootloader can also be told to <em>receive</em> a program
+    over a USB/serial cable instead of reading flash — this “download mode” is how we'll
+    get our image onto the chip in the first place. Once it's there, every reset follows
+    the boot story above: ROM → load our image → jump to Ember's first instruction.
+  </div>
+
+  <h3>The bigger picture: how other computers boot</h3>
+
+  <p>This same pattern scales all the way up. When you switch on a PC:</p>
+  <ul>
+    <li>A built-in chip (called the <strong>BIOS</strong> or <strong>UEFI</strong>) runs
+    first — the PC's version of our ROM bootloader.</li>
+    <li>It finds and loads a small program from disk called a <strong>bootloader</strong>
+    (you may have heard of GRUB).</li>
+    <li>That bootloader loads the big operating system (Windows, Linux, macOS).</li>
+  </ul>
+
+  <p>Notice it's often <strong>multi-stage</strong>: a tiny program loads a bigger one,
+  which loads a bigger one still. Each stage exists because the one before it was too
+  small or too simple to do everything. Our ESP32 follows the same idea, just with fewer
+  and smaller stages — which, again, is part of why it's such a good place to learn.</p>
+
+  <hr>
+
+  <h3>Chapter 4 — Takeaways</h3>
+  <ul>
+    <li><strong>Booting</strong> solves a chicken-and-egg puzzle: you need a program
+    running to load a program.</li>
+    <li>The fix is a tiny program burned permanently into <strong>ROM</strong>
+    (read-only memory) — the <strong>ROM bootloader</strong> — which always runs first at
+    power-on.</li>
+    <li>It <strong>finds</strong> your program in flash, <strong>loads</strong> it (copies
+    each piece to its proper RAM address), and <strong>jumps</strong> to it.</li>
+    <li>The program is packaged as an <strong>image</strong> with a <strong>header</strong>
+    listing where each piece goes and the <strong>entry point</strong> (first
+    instruction).</li>
+    <li>Right after the jump, the CPU is <strong>bare</strong>; our first job is
+    <strong>startup code</strong> that prepares the environment (Chapter 6).</li>
+    <li>PCs boot the same way (BIOS/UEFI → bootloader → OS), often in multiple stages.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 5: <strong>The Linker Script &amp; the Memory Map</strong>,
+  where we decide exactly where every piece of our program lives in memory — the “packing
+  list” this chapter kept referring to, written by us.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 4 of 13 · a living book, written as we build.</p>
 </section>
 
 </div>
