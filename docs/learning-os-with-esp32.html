@@ -78,7 +78,7 @@
   <ol>
     <li><a class="done" href="#ch1">What Is an Operating System?</a></li>
     <li><a class="done" href="#ch2">Meet the Hardware: ESP32-C3 &amp; RISC-V</a></li>
-    <li><a class="soon">From Source to Silicon: Compiler, Assembler, Linker</a></li>
+    <li><a class="done" href="#ch3">From Source to Silicon: Compiler, Assembler, Linker</a></li>
     <li><a class="soon">Booting: Power-On to First Instruction</a></li>
     <li><a class="soon">The Linker Script &amp; the Memory Map</a></li>
     <li><a class="soon">Assembly &amp; the Boot Code</a></li>
@@ -477,6 +477,193 @@
   meeting the compiler, assembler, and linker along the way.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 2 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch3">
+  <div class="kicker">Chapter 3</div>
+  <h2>From Source to Silicon: Compiler, Assembler, Linker</h2>
+
+  <p>You type your program as <em>text</em> — words like <code>if</code> and
+  <code>while</code>, and names you make up yourself for your own pieces of code. But
+  the CPU we met in Chapter 2 understands none of that. It only understands <strong>machine code</strong>: bare
+  numbers. So between the code you write and the chip that runs it sits a small
+  assembly line of tools that translate one into the other. This chapter follows your
+  code down that assembly line.</p>
+
+  <h3>The gap: we write words, the CPU eats numbers</h3>
+
+  <p>Remember that a CPU instruction is a tiny action like “add two numbers” or “jump
+  to there.” To the chip, each instruction is just a 32-bit number — a pattern of bits.
+  A real program is thousands of these numbers in a row. No human could write that
+  directly and stay sane.</p>
+
+  <p>So we write in friendlier <strong>languages</strong>, and let tools do the
+  translation. There are three rungs on this ladder, from most human to most machine:</p>
+
+  <table>
+    <tr><th>Level</th><th>What it looks like</th><th>Who it's for</th></tr>
+    <tr><td><strong>High-level</strong> (C)</td><td><code>count = count + 4;</code></td><td>Humans. Readable, hides the CPU's details.</td></tr>
+    <tr><td><strong>Assembly</strong></td><td><code>addi a0, a0, 4</code></td><td>Still text, but one line ≈ one CPU instruction.</td></tr>
+    <tr><td><strong>Machine code</strong></td><td><code>0x00450513</code></td><td>The CPU. Pure numbers — the only thing it truly runs.</td></tr>
+  </table>
+
+  <p>Those three rows are <em>the same instruction</em>, written three ways. The whole
+  job of our tools is to walk your code down that table, from the top row to the bottom.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Imagine you write a recipe in plain English, but your kitchen is run by a robot that
+    only understands precise motor commands (“rotate joint 2 by 15°”). You need a
+    translator to turn “stir gently” into the exact motions. The compiler and friends
+    are that translator — turning your readable instructions into the chip's exact
+    motions.
+  </div>
+
+  <h3>The assembly line, at a glance</h3>
+
+  <p>Here is the whole pipeline. We'll walk through each box.</p>
+
+  <pre><code>  your source            machine code               final program
+  ┌──────────┐  compiler  ┌──────────┐  assembler  ┌──────────┐  linker  ┌────────────┐
+  │  a code  │ ─────────▶ │ assembly │ ──────────▶ │ an object│ ───────▶ │ a runnable │
+  │   file   │            │  (text)  │             │   file   │          │  program   │
+  └──────────┘            └──────────┘             └──────────┘          └────────────┘
+   (you write)          (human-readable        (machine code with      (everything placed
+                         instructions)          blanks + a list of      at real addresses,
+                                                names it needs)          blanks filled in)</code></pre>
+
+  <p>(Hand-written assembly skips the first arrow — it's already assembly, so it goes
+  straight to the assembler.)</p>
+
+  <h3>Stage 1 — the compiler (C → assembly)</h3>
+
+  <p>The <strong>compiler</strong> reads your high-level C and rewrites it as assembly:
+  the same logic, but expressed as the simple step-by-step instructions the CPU family
+  understands. One line of C often becomes several lines of assembly, because the CPU
+  works in very small steps.</p>
+
+  <p>The compiler also does a lot of quiet, clever work here — choosing which registers
+  to use, and (if you ask) making the code smaller or faster. The compiler we use is
+  called <strong>GCC</strong> (the GNU Compiler Collection).</p>
+
+  <h3>Stage 2 — the assembler (assembly → machine code)</h3>
+
+  <p>The <strong>assembler</strong> takes that assembly text and converts each line into
+  its machine-code number. The result is an <strong>object file</strong> (ending in
+  <code>.o</code>). It contains real machine code — but it is <em>not yet runnable</em>,
+  for one important reason.</p>
+
+  <div class="box note">
+    <span class="tag">Key idea: object files have “blanks”</span>
+    When the assembler processes one file by itself, it doesn't yet know the final
+    memory address of everything (some things live in <em>other</em> files it hasn't
+    seen). So wherever an address is needed, it leaves a <strong>blank</strong> and
+    writes a note: “fill this in later, once we know the final address of that thing”
+    (it might even live in a different file). Each object file therefore carries (1)
+    machine code with blanks, and (2) a <strong>list of names</strong> — called
+    <strong>symbols</strong> — that it either provides or still needs from elsewhere.
+  </div>
+
+  <h3>Stage 3 — the linker (combine, place, fill in the blanks)</h3>
+
+  <p>The <strong>linker</strong> is the tool that turns a pile of object files into one
+  finished program. It does three things:</p>
+  <ol>
+    <li><strong>Combines</strong> all the object files into one.</li>
+    <li><strong>Places</strong> everything at real memory addresses — for us, guided by
+    the <em>linker script</em> we'll study in Chapter 5.</li>
+    <li><strong>Fills in all the blanks</strong>: now that it knows where everything
+    lives, it goes back and writes the real addresses into every note the assembler
+    left. (This step has a fancy name: <em>relocation</em>.)</li>
+  </ol>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Several authors each write a chapter (the object files), full of cross-references
+    like “see page ___.” Nobody can fill in the page numbers until all chapters are
+    bound together and the final page count is known. The linker is the editor who
+    binds the chapters, decides the final page numbers, and goes back to fill in every
+    “see page ___.”
+  </div>
+
+  <p>The linker's output is a complete, runnable program, saved in a standard file
+  format called <strong>ELF</strong>. (ELF is simply the name of that file format — the
+  way <code>.jpg</code> is a format for pictures. You don't need to know its details;
+  just recognize it as “the format a finished program comes in.”) An ELF file holds the
+  machine code <em>plus</em> a description of where each part should live in memory and
+  where to start running.</p>
+
+  <h3>One extra step for a microcontroller</h3>
+
+  <p>On a PC, an ELF file is ready to run — the operating system knows how to load it.
+  But our chip has no operating system to do that loading. Its built-in startup code
+  expects a specific, simpler <strong>image</strong> format. So we add one final
+  conversion: a separate tool repackages the ELF into that simpler image. That image is
+  what we actually write onto the chip's flash. We'll see exactly how — and which tool
+  does it — in Chapter 4 (Booting).</p>
+
+  <h3>The toolchain — and “cross-compiling”</h3>
+
+  <p>That whole set of tools — compiler, assembler, linker, and helpers — for a
+  particular CPU family is called a <strong>toolchain</strong>.</p>
+
+  <p>Here's a twist worth knowing: we run these tools on your powerful PC, but the
+  program they produce runs on the tiny ESP32-C3, a <em>different</em> kind of CPU. When
+  you build a program on one type of machine to run on another, it's called
+  <strong>cross-compiling</strong>. Our toolchain's name even says so:
+  <code>riscv64-unknown-elf-gcc</code> — “GCC that produces RISC-V code.”</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    A big film studio (your PC) has all the heavy equipment to <em>produce</em> a movie,
+    but the finished movie plays on a small phone (the chip). You don't edit the film on
+    the phone — you use the powerful studio to make something the phone can play. That's
+    cross-compiling.
+  </div>
+
+  <h3>“From scratch,” and the one tool we don't build</h3>
+
+  <p>This book builds an OS from scratch — we write the boot code, the drivers, the
+  scheduler, all of it. But we do <em>not</em> write the compiler, assembler, or linker.
+  Why not? Because building a compiler is an entire separate project (a big one!), and
+  it has nothing to do with learning how an OS works. The toolchain is simply the pencil
+  we write with — not part of the thing we're writing.</p>
+
+  <div class="box esp">
+    <span class="tag">Looking ahead to Ember</span>
+    When we start building our OS in the coming chapters, every source file we write —
+    C or assembly — will travel down this exact assembly line to become something the
+    chip can run: <strong>compile → assemble → link → package</strong>. We'll arrange
+    things so that a single command does the whole journey for us, but underneath it's
+    always these same steps.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 3 — Takeaways</h3>
+  <ul>
+    <li>The CPU only runs <strong>machine code</strong> (numbers). We write in friendlier
+    languages and let tools translate down to it.</li>
+    <li>The pipeline: <strong>compiler</strong> (C → assembly) → <strong>assembler</strong>
+    (assembly → object files of machine code) → <strong>linker</strong> (combine, place,
+    fill in address blanks) → a runnable <strong>ELF</strong>.</li>
+    <li>Object files contain machine code with <strong>blanks</strong> and a list of
+    <strong>symbols</strong>; the linker fills the blanks once it knows final addresses.</li>
+    <li>A microcontroller needs one more step: repackaging the ELF into a flashable
+    <strong>image</strong>.</li>
+    <li>The full set of tools is a <strong>toolchain</strong>; building on a PC for a
+    different chip is <strong>cross-compiling</strong>.</li>
+    <li>We build the OS from scratch but reuse the toolchain — it's our pencil, not our
+    subject.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 4: <strong>Booting</strong>, where we follow what
+  happens in the first instants after power-on: how the chip's built-in startup code
+  finds our image and hands control to the very first instruction of our OS.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 3 of 13 · a living book, written as we build.</p>
 </section>
 
 </div>
