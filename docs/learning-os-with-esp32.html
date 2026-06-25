@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learning OS with ESP32 — A Build-From-Scratch Book</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --ink:#e6e8ec; --muted:#9aa3b2;
+    --accent:#ff8c42; --accent2:#5cc8ff; --line:#262b36; --code:#1b1f27;
+    --green:#7ee081; --maxw:760px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    display:flex;
+  }
+  /* sidebar */
+  nav{
+    position:sticky; top:0; align-self:flex-start;
+    width:300px; min-width:300px; height:100vh; overflow-y:auto;
+    background:var(--panel); border-right:1px solid var(--line); padding:28px 22px;
+  }
+  nav h1{font-size:18px; margin:0 0 4px; letter-spacing:.2px}
+  nav .sub{color:var(--muted); font-size:13px; margin-bottom:22px}
+  nav ol{list-style:none; margin:0; padding:0; counter-reset:ch}
+  nav li{counter-increment:ch; margin:2px 0}
+  nav li a{
+    display:block; color:var(--muted); text-decoration:none; font-size:14px;
+    padding:7px 10px 7px 38px; border-radius:7px; position:relative;
+  }
+  nav li a::before{
+    content:counter(ch); position:absolute; left:10px; top:7px;
+    width:20px; height:20px; line-height:20px; text-align:center; font-size:11px;
+    border-radius:50%; background:var(--line); color:var(--muted);
+  }
+  nav li a:hover{background:var(--code); color:var(--ink)}
+  nav li a.done::before{background:var(--accent); color:#1a1004; font-weight:700}
+  nav li a.done{color:var(--ink)}
+  nav li a.soon{opacity:.5; cursor:default}
+  /* content */
+  main{flex:1; padding:56px 40px 120px; min-width:0}
+  .wrap{max-width:var(--maxw); margin:0 auto}
+  .kicker{color:var(--accent); font-size:13px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase}
+  h2{font-size:30px; line-height:1.25; margin:6px 0 18px}
+  h3{font-size:20px; margin:34px 0 10px; color:#fff}
+  p{margin:14px 0}
+  a{color:var(--accent2)}
+  code{background:var(--code); padding:2px 6px; border-radius:5px; font-family:"SF Mono",ui-monospace,Menlo,Consolas,monospace; font-size:.9em}
+  pre{background:var(--code); border:1px solid var(--line); border-radius:10px; padding:16px 18px; overflow-x:auto}
+  pre code{background:none; padding:0; font-size:13px; line-height:1.6}
+  .box{border-radius:12px; padding:16px 18px; margin:22px 0; border:1px solid var(--line)}
+  .note{background:rgba(92,200,255,.07); border-color:rgba(92,200,255,.3)}
+  .esp{background:rgba(255,140,66,.08); border-color:rgba(255,140,66,.35)}
+  .analogy{background:rgba(126,224,129,.06); border-color:rgba(126,224,129,.28)}
+  .box .tag{font-size:12px; font-weight:700; letter-spacing:.6px; text-transform:uppercase; display:block; margin-bottom:6px}
+  .note .tag{color:var(--accent2)} .esp .tag{color:var(--accent)} .analogy .tag{color:var(--green)}
+  table{border-collapse:collapse; width:100%; margin:20px 0; font-size:14px}
+  th,td{border:1px solid var(--line); padding:9px 12px; text-align:left; vertical-align:top}
+  th{background:var(--code)}
+  hr{border:none; border-top:1px solid var(--line); margin:40px 0}
+  .foot{color:var(--muted); font-size:13px; margin-top:40px}
+  .next{color:var(--muted); font-style:italic}
+  @media(max-width:880px){
+    body{flex-direction:column}
+    nav{position:static; width:100%; min-width:0; height:auto; border-right:none; border-bottom:1px solid var(--line)}
+    main{padding:32px 20px 80px}
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <h1>Learning OS with ESP32</h1>
+  <div class="sub">Building a tiny operating system from scratch on the ESP32-C3 (RISC-V)</div>
+  <ol>
+    <li><a class="done" href="#ch1">What Is an Operating System?</a></li>
+    <li><a class="done" href="#ch2">Meet the Hardware: ESP32-C3 &amp; RISC-V</a></li>
+    <li><a class="soon">From Source to Silicon: Compiler, Assembler, Linker</a></li>
+    <li><a class="soon">Booting: Power-On to First Instruction</a></li>
+    <li><a class="soon">The Linker Script &amp; the Memory Map</a></li>
+    <li><a class="soon">Assembly &amp; the Boot Code</a></li>
+    <li><a class="soon">Talking to Hardware: MMIO &amp; Drivers</a></li>
+    <li><a class="soon">Interrupts &amp; Exceptions</a></li>
+    <li><a class="soon">Threads &amp; the Context Switch</a></li>
+    <li><a class="soon">Scheduling</a></li>
+    <li><a class="soon">Synchronization</a></li>
+    <li><a class="soon">Memory Management</a></li>
+    <li><a class="soon">Beyond the Basics: What Bigger OSes Add</a></li>
+  </ol>
+</nav>
+
+<main>
+<div class="wrap">
+
+<section id="ch1">
+  <div class="kicker">Chapter 1</div>
+  <h2>What Is an Operating System?</h2>
+
+  <p>Before we write a single line of an operating system, we should agree on what
+  one actually <em>is</em> — because the word gets used loosely. Most people picture
+  Windows or Android: windows, icons, apps. Those are <em>parts</em> of an OS, but
+  they are the visible tip. The real operating system lives underneath, and you can
+  build a complete, useful one with no screen at all. That's exactly what we'll do.</p>
+
+  <h3>The core idea: a manager between programs and hardware</h3>
+
+  <p>A computer is, at heart, a <strong>processor (CPU)</strong> connected to
+  <strong>memory</strong> and some <strong>devices</strong> (a timer, pins, a serial
+  port, storage, a radio). Raw hardware is dumb and unforgiving: it does precisely
+  what it's told, one instruction at a time, with no safety net.</p>
+
+  <p>An <strong>operating system is the layer of software that sits between your
+  programs and that raw hardware</strong>, and does two big jobs:</p>
+
+  <table>
+    <tr><th>Job</th><th>What it means</th></tr>
+    <tr><td><strong>Manage resources</strong></td>
+        <td>The CPU, memory, and devices are limited and shared. The OS decides
+        <em>who gets the CPU and when</em>, <em>which memory belongs to whom</em>, and
+        <em>who is allowed to use a device</em>.</td></tr>
+    <tr><td><strong>Provide abstractions</strong></td>
+        <td>Instead of forcing every program to know the exact hardware, the OS offers
+        clean, reusable ideas: a “task,” a “file,” a “message.” Programs use those
+        instead of poking hardware directly.</td></tr>
+  </table>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Think of the OS as the <strong>manager of a busy shared workshop</strong>. The
+    tools (CPU, memory, devices) are limited. Without a manager, workers grab tools at
+    random and chaos follows. The manager schedules who uses what and when, keeps one
+    worker from wrecking another's bench, and hands out simple request forms (“I need
+    the drill”) so nobody has to understand the wiring of every machine.
+  </div>
+
+  <h3>What does an OS concretely <em>do</em>?</h3>
+
+  <p>Across operating systems big and small, the same handful of responsibilities show
+  up. We'll meet each of these as its own chapter later; here's the map of the
+  territory:</p>
+
+  <table>
+    <tr><th>Responsibility</th><th>The question it answers</th></tr>
+    <tr><td>Scheduling</td><td>Many things want to run — which one runs on the CPU right now, and for how long?</td></tr>
+    <tr><td>Memory management</td><td>Who owns which region of memory? How is it handed out and reclaimed?</td></tr>
+    <tr><td>Concurrency &amp; synchronization</td><td>How do simultaneous activities cooperate without corrupting each other's data?</td></tr>
+    <tr><td>Device drivers / I/O</td><td>How do we actually talk to a pin, a serial port, a sensor, a disk?</td></tr>
+    <tr><td>Interrupt handling</td><td>How does the system react instantly when hardware shouts “something happened”?</td></tr>
+    <tr><td>(Bigger OSes) Files, processes, networking, users</td><td>Long-term storage, isolation between programs, talking to other machines, security.</td></tr>
+  </table>
+
+  <h3>The kernel vs. the operating system</h3>
+
+  <p>You'll hear the word <strong>kernel</strong> a lot. The kernel is the
+  <em>central, always-resident core</em> of the OS — the part with the most privilege,
+  which directly controls the CPU, memory, and devices. The scheduler, the memory
+  manager, and the lowest-level device handling live in the kernel.</p>
+
+  <p>The “operating system” as a whole is usually the kernel <em>plus</em> the extra
+  pieces layered on top: a startup routine, libraries, drivers, maybe a shell, a file
+  system, networking. In this book we build a small kernel and a few of those pieces.</p>
+
+  <div class="box note">
+    <span class="tag">Key distinction</span>
+    <strong>Kernel</strong> = the privileged core that must always be present.
+    <strong>OS</strong> = the kernel plus the surrounding services that make it usable.
+    A minimal but real OS can be almost entirely “just the kernel,” which is the style
+    we'll build.
+  </div>
+
+  <h3>Two families: general-purpose OS vs. real-time OS</h3>
+
+  <p>Operating systems split into two broad styles, and knowing which we're building
+  shapes every later decision.</p>
+
+  <table>
+    <tr><th></th><th>General-Purpose OS</th><th>Real-Time OS (RTOS)</th></tr>
+    <tr><td>Examples</td><td>Linux, Windows, macOS, Android</td><td>FreeRTOS, Zephyr — and what we'll build</td></tr>
+    <tr><td>Runs on</td><td>PCs, phones, servers (big CPUs, lots of RAM)</td><td>Microcontrollers (tiny CPUs, kilobytes of RAM)</td></tr>
+    <tr><td>Optimized for</td><td>Throughput, fairness, running many varied apps</td><td><strong>Predictable timing</strong> — responding within a guaranteed deadline</td></tr>
+    <tr><td>Typical size</td><td>Millions of lines; gigabytes installed</td><td>Thousands of lines; kilobytes installed</td></tr>
+  </table>
+
+  <p>“Real-time” doesn't mean “fast” — it means <em>predictable</em>. If an airbag
+  controller must react within 10&nbsp;milliseconds, <em>every</em> time, an RTOS is
+  built to guarantee that. We're building an RTOS-style kernel because it's small
+  enough to understand fully, and because our hardware is a microcontroller.</p>
+
+  <h3>Where the ESP32 fits</h3>
+
+  <p>Our target, the <strong>ESP32-C3</strong>, is a <em>microcontroller</em>: a whole
+  tiny computer — CPU, memory, and devices — on a single chip the size of a fingernail,
+  costing a couple of dollars. It has about 400&nbsp;KB of RAM (a PC has millions of
+  times more) and no screen. This is the natural home of a small OS, and it's why we
+  can realistically build one ourselves: the whole system is small enough to fit in
+  your head. We'll meet this chip properly in Chapter&nbsp;2.</p>
+
+  <div class="box esp">
+    <span class="tag">Our project: “Ember”</span>
+    Throughout this book we build a small OS called <strong>Ember</strong>, entirely
+    from scratch, on the ESP32-C3. “From scratch” means we write the boot code, the
+    drivers, the scheduler — everything — ourselves, using no pre-made OS or vendor
+    framework. By the end you'll have a real multitasking kernel <em>and</em> understand
+    every line of it.
+  </div>
+
+  <h3>“From scratch” and “bare metal”</h3>
+
+  <p>You'll hear <strong>bare metal</strong> a lot in embedded programming. It means
+  running code <em>directly on the hardware with no operating system underneath</em>.
+  When you write bare-metal code, there is nothing to catch you: no OS to load your
+  program, give it memory, or clean up after a crash. You are the first and only
+  software running.</p>
+
+  <p>That sounds intimidating, but it's the perfect place to learn — because to build
+  an OS, you must <em>start</em> bare-metal and then become the very thing that was
+  missing. The first half of this book is the journey from “bare metal, nothing works”
+  to “a system that can run several tasks at once.”</p>
+
+  <h3>What an OS is <em>not</em></h3>
+
+  <p>Three quick myths to clear up, since they trip up beginners:</p>
+  <ul>
+    <li><strong>An OS is not the graphical interface.</strong> The desktop is an app
+    running <em>on</em> the OS. Our OS will have no graphics at all and still be a
+    complete OS.</li>
+    <li><strong>An OS is not magic that makes hardware work.</strong> It's ordinary
+    code that reads and writes the same memory and registers you can. It just does so
+    carefully, on everyone's behalf.</li>
+    <li><strong>An OS doesn't have to be huge.</strong> Linux is enormous, but the
+    <em>essential</em> ideas fit in a few thousand lines — which is what makes this
+    project possible.</li>
+  </ul>
+
+  <hr>
+
+  <h3>Chapter 1 — Takeaways</h3>
+  <ul>
+    <li>An OS is the software layer between programs and hardware; its two big jobs are
+    <strong>managing resources</strong> and <strong>providing abstractions</strong>.</li>
+    <li>Core responsibilities: scheduling, memory management, synchronization, drivers,
+    interrupts (plus files/processes/networking in larger systems).</li>
+    <li>The <strong>kernel</strong> is the privileged core; the <strong>OS</strong> is
+    the kernel plus surrounding services.</li>
+    <li><strong>General-purpose</strong> OSes optimize for throughput; <strong>real-time</strong>
+    OSes optimize for predictable timing. We build an RTOS-style kernel.</li>
+    <li>We build on the <strong>ESP32-C3</strong>, starting <strong>bare metal</strong>
+    and growing into a real multitasking OS named <strong>Ember</strong>.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 2: <strong>Meet the Hardware: ESP32-C3 &amp; RISC-V</strong>,
+  where we look at the actual CPU, its registers, the memory map, and what makes a
+  microcontroller different from the computer on your desk.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 1 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch2">
+  <div class="kicker">Chapter 2</div>
+  <h2>Meet the Hardware: ESP32-C3 &amp; RISC-V</h2>
+
+  <p>We can't build an operating system without knowing the machine it runs on. So
+  this chapter is a friendly tour of our hardware. Don't worry about memorizing
+  numbers — the goal is to build a <em>mental picture</em> of what's inside the chip
+  and the vocabulary we'll use for the rest of the book.</p>
+
+  <h3>A whole computer on one chip</h3>
+
+  <p>The computer on your desk is made of separate parts: a processor, sticks of
+  memory, a hard drive, all plugged into a big board. A <strong>microcontroller</strong>
+  squeezes all of those onto a <em>single chip</em> the size of a fingernail. The
+  ESP32-C3 is one of these.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    A PC is like a <strong>house</strong> with separate rooms — a study (CPU), a
+    library (memory), a garage (storage). A microcontroller is a tiny <strong>studio
+    apartment</strong>: the bed, kitchen, and desk are all in one small room. Less
+    space, but everything's within arm's reach — and easy to understand all at once.
+  </div>
+
+  <p>Inside the ESP32-C3, the three things we care about are:</p>
+  <table>
+    <tr><th>Part</th><th>What it is</th><th>Everyday comparison</th></tr>
+    <tr><td><strong>CPU</strong> (processor)</td><td>The “brain” that runs instructions one after another.</td><td>The worker doing the actual tasks.</td></tr>
+    <tr><td><strong>Memory</strong></td><td>Where instructions and data are stored while the chip runs.</td><td>The worker's desk and notebook.</td></tr>
+    <tr><td><strong>Peripherals</strong></td><td>Built-in devices: pins, timers, a serial port, a radio, etc.</td><td>The tools and machines the worker operates.</td></tr>
+  </table>
+
+  <h3>The CPU and its “instruction set”</h3>
+
+  <p>The CPU does just one kind of thing, over and over, billions of times a second:
+  fetch an instruction from memory, do it, move to the next. Each instruction is
+  tiny — “add these two numbers,” “copy this value to memory,” “jump to there.”</p>
+
+  <p>The exact list of instructions a CPU understands — its <em>vocabulary</em> — is
+  called its <strong>instruction set architecture</strong>, or <strong>ISA</strong>.
+  Different CPU families speak different vocabularies. Your laptop probably speaks
+  <em>x86</em>; your phone speaks <em>ARM</em>. The ESP32-C3 speaks <strong>RISC-V</strong>
+  (say “risk-five”).</p>
+
+  <div class="box note">
+    <span class="tag">Why RISC-V matters to us</span>
+    RISC-V is an <strong>open, free</strong> instruction set — anyone can use it without
+    a license. It's also deliberately <strong>small and clean</strong>: the core has
+    only a few dozen simple instructions. That simplicity is wonderful for learning —
+    it's why we picked the RISC-V version of the ESP32 rather than older ones that use
+    a more complicated vocabulary.
+  </div>
+
+  <p>The “32” in “32-bit RISC-V” means the CPU naturally works with numbers that are
+  <strong>32 bits</strong> wide. We'll unpack “bits” in a moment.</p>
+
+  <h3>Registers: the CPU's hands</h3>
+
+  <p>Here's a fact that surprises beginners: the CPU <em>cannot</em> do math directly
+  on memory. It first has to pull values out of memory into a tiny set of built-in
+  slots called <strong>registers</strong>, work on those, then put results back.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Memory is a giant <strong>filing cabinet</strong> behind you. Registers are the
+    <strong>few items you place on your desk</strong> to actually work on right now.
+    You can't write on a folder while it's in the cabinet — you take it out (load it
+    into a register), edit it, and file it back (store it to memory).
+  </div>
+
+  <p>RISC-V has <strong>32 registers</strong> for whole numbers. Each is just a slot
+  holding one 32-bit value. They have numbers (<code>x0</code>–<code>x31</code>) and
+  friendly names that hint at their usual job. A few we'll see constantly:</p>
+
+  <table>
+    <tr><th>Name</th><th>Job</th></tr>
+    <tr><td><code>zero</code></td><td>Always holds 0 — a permanent, handy source of zero.</td></tr>
+    <tr><td><code>sp</code></td><td>“Stack pointer” — remembers the top of the scratch area called the stack (Chapter 6).</td></tr>
+    <tr><td><code>a0</code>, <code>a1</code>…</td><td>Carry values into and out of functions; also general scratch.</td></tr>
+    <tr><td><code>ra</code></td><td>“Return address” — where a function should jump back to when it finishes.</td></tr>
+  </table>
+
+  <p>That's all a register is: a named slot for one number. We'll use them by name when
+  we read the boot code in Chapter 6.</p>
+
+  <h3>Bits, bytes, and why everything's in hex</h3>
+
+  <p>Everything in a computer is built from <strong>bits</strong>. A bit is a single
+  tiny switch that is either <strong>0 or 1</strong>. Bits are grouped:</p>
+  <ul>
+    <li>8 bits = 1 <strong>byte</strong> (can hold a value from 0 to 255).</li>
+    <li>On our 32-bit CPU, 4 bytes = 32 bits = 1 <strong>word</strong> — the size the
+    CPU likes to work with.</li>
+  </ul>
+
+  <p>Writing long strings of 0s and 1s is painful, so we use <strong>hexadecimal</strong>
+  (“hex”) as shorthand. Hex counts using 16 symbols: 0–9 then A–F. We mark hex numbers
+  with a <code>0x</code> prefix. You don't need to do hex math in your head — just
+  recognize that <code>0x60004000</code> is simply “a number, written in hex,” usually
+  an address. Why hex? Because one hex digit packs exactly four bits, so hex lines up
+  neatly with how the hardware groups bits.</p>
+
+  <h3>Two kinds of memory: RAM and flash</h3>
+
+  <p>The chip has two very different kinds of memory, and the difference matters a lot:</p>
+
+  <table>
+    <tr><th></th><th>RAM (SRAM)</th><th>Flash</th></tr>
+    <tr><td>Keeps data when power is off?</td><td><strong>No</strong> — wiped on every power-off.</td><td><strong>Yes</strong> — keeps it.</td></tr>
+    <tr><td>Speed</td><td>Very fast.</td><td>Slower.</td></tr>
+    <tr><td>Used for</td><td>Live data and code while running.</td><td>Storing your program so it survives reboots.</td></tr>
+    <tr><td>Size on ESP32-C3</td><td>about 400 KB</td><td>a few MB (e.g. 4 MB)</td></tr>
+  </table>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    RAM is a <strong>whiteboard</strong>: fast to write on, but wiped clean when you
+    leave the room (power off). Flash is a <strong>notebook</strong>: slower to write,
+    but your notes are still there tomorrow. Your program lives in the notebook (flash)
+    and is copied to the whiteboard (RAM) to actually be worked on.
+  </div>
+
+  <h3>The address space: every byte has a house number</h3>
+
+  <p>How does the CPU refer to a specific byte of memory? Every byte has a unique
+  number called its <strong>address</strong>. Picture one impossibly long street where
+  every house has a number — that whole street is the <strong>address space</strong>.</p>
+
+  <p>The clever part: different stretches of that street lead to different things. Some
+  addresses are RAM, some are flash, and — importantly — <em>some addresses aren't
+  memory at all; they're control panels for the peripherals</em>. This single idea is
+  the secret to how software controls hardware, and it has a name we'll use often:</p>
+
+  <div class="box note">
+    <span class="tag">Key idea: memory-mapped I/O</span>
+    On the ESP32-C3, talking to a device (like turning a pin on) is done by
+    <strong>writing a number to a special address</strong>. The pin-control hardware
+    “lives” at certain addresses, so writing there flips real-world voltage. This trick
+    — devices appearing as addresses — is called <strong>memory-mapped I/O (MMIO)</strong>,
+    and we'll use it directly in Chapter 7.
+  </div>
+
+  <p>A rough sketch of the ESP32-C3's address space (don't memorize the numbers — just
+  notice that <em>different regions mean different things</em>):</p>
+  <table>
+    <tr><th>Address region (hex)</th><th>What lives there</th></tr>
+    <tr><td>around <code>0x3FC8_0000</code></td><td>RAM, seen as data</td></tr>
+    <tr><td>around <code>0x4038_0000</code></td><td>The same RAM, seen as code</td></tr>
+    <tr><td>around <code>0x4200_0000</code></td><td>Flash (your stored program)</td></tr>
+    <tr><td>around <code>0x6000_0000</code></td><td>Peripheral control panels (MMIO)</td></tr>
+  </table>
+  <p>We'll explain why RAM appears at two different addresses when we write the memory
+  map in Chapter 5 — it's a quirk of this chip worth understanding, not a typo.</p>
+
+  <h3>The clock: the heartbeat</h3>
+
+  <p>A CPU needs a steady beat to step through its instructions, one after another.
+  That beat is called the <strong>clock</strong>. The ESP32-C3's clock can beat up to
+  <strong>160 million times a second</strong> (this is what “160 MHz” means). On each
+  beat, the CPU makes a little progress. But here's the catch: the CPU can only work on
+  <strong>one instruction at a time</strong>. So no matter how fast it is, it can still
+  only do <em>one</em> task at any given moment. When several tasks all want to run,
+  they have to <strong>take turns</strong> sharing the CPU — and deciding how they take
+  turns is one of the OS's most important jobs.</p>
+
+  <h3>One thing this chip <em>doesn't</em> have: an MMU</h3>
+
+  <p>Big computers contain a part called the <strong>Memory Management Unit (MMU)</strong>.
+  It does two jobs: it lets each program believe it has its own private memory, and it
+  blocks one program from touching another's memory. It's the hardware that makes
+  crashes stay contained on a PC.</p>
+
+  <p>Our ESP32-C3 has <strong>no MMU</strong>. This has two consequences that shape our
+  whole OS:</p>
+  <ul>
+    <li><strong>Simpler:</strong> there's just one real memory that everyone shares, at
+    real addresses. No translation to learn. Great for understanding.</li>
+    <li><strong>Less protected:</strong> nothing stops a buggy task from scribbling over
+    another's data. On a PC the OS + MMU would catch this; here we must be more
+    disciplined.</li>
+  </ul>
+
+  <div class="box esp">
+    <span class="tag">Why this matters for Ember</span>
+    Because there's no MMU, our OS keeps everything in one shared memory space and
+    relies on <em>placement</em> (deciding where things go) rather than hardware
+    protection. This is exactly why the <strong>linker script</strong> (Chapter 5) is so
+    central for us — with no MMU, <em>we</em> are the memory manager.
+  </div>
+
+  <h3>Privilege: who's allowed to do what</h3>
+
+  <p>One last idea to plant now. CPUs can run code at different <strong>privilege
+  levels</strong> — think “admin mode” vs “regular-user mode.” The most powerful level
+  on RISC-V is called <strong>machine mode</strong>, where code may touch anything,
+  including the chip's deepest settings. When the ESP32-C3 powers on, it starts in
+  machine mode — so our kernel begins with full control. (Bigger OSes use the lower,
+  restricted levels to fence off ordinary apps; we'll mostly live in machine mode.)</p>
+
+  <hr>
+
+  <h3>Chapter 2 — Takeaways</h3>
+  <ul>
+    <li>A <strong>microcontroller</strong> is a whole computer — CPU, memory, peripherals — on one tiny chip.</li>
+    <li>The CPU runs simple instructions from its <strong>instruction set (ISA)</strong>; ours speaks <strong>RISC-V</strong>, chosen for being open and simple.</li>
+    <li><strong>Registers</strong> are the CPU's handful of working slots; it loads from memory, computes on registers, stores back.</li>
+    <li>Everything is <strong>bits</strong> → bytes → 32-bit words; addresses are written in <strong>hex</strong>.</li>
+    <li><strong>RAM</strong> is fast but forgets on power-off; <strong>flash</strong> keeps your program. Every byte has an <strong>address</strong>; the full range is the <strong>address space</strong>.</li>
+    <li>Some addresses are devices, not memory — <strong>memory-mapped I/O (MMIO)</strong> is how software controls hardware.</li>
+    <li>Our chip has <strong>no MMU</strong>: one shared memory, simpler but unprotected — which is why placement (the linker script) matters so much.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 3: <strong>From Source to Silicon</strong>, where we
+  follow your code on its journey from text you type into instructions the chip can run —
+  meeting the compiler, assembler, and linker along the way.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 2 of 13 · a living book, written as we build.</p>
+</section>
+
+</div>
+</main>
+
+</body>
+</html>
