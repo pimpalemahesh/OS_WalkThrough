@@ -84,7 +84,7 @@
     <li><a class="done" href="#ch4">Booting: Power-On to First Instruction</a></li>
     <li><a class="done" href="#ch5">The Linker Script &amp; the Memory Map</a></li>
     <li><a class="done" href="#ch6">Assembly &amp; the Boot Code</a></li>
-    <li><a class="soon">Talking to Hardware: MMIO &amp; Drivers</a></li>
+    <li><a class="done" href="#ch7">Talking to Hardware: MMIO &amp; Drivers</a></li>
     <li><a class="soon">Interrupts &amp; Exceptions</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
@@ -1544,6 +1544,455 @@ while (dst &lt; _data_end)
   pin on and off by writing to an address.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 6 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch7">
+  <div class="kicker">Chapter 7</div>
+  <h2>Talking to Hardware: MMIO &amp; Drivers</h2>
+
+  <p>The boot code handed control to C, so we can finally write normal code. But an OS
+  isn't useful until it can <em>control hardware</em> — light an LED, send a character,
+  read a sensor. This chapter answers the central question: <strong>how does software make
+  physical things happen?</strong> The answer turns out to be wonderfully simple.</p>
+
+  <h3>The big secret: hardware lives at addresses</h3>
+
+  <p>Recall from Chapter 2 the idea of <strong>memory-mapped I/O (MMIO)</strong>: some
+  addresses aren't memory at all — they're control panels for devices. Writing a number to
+  one of those addresses doesn't store data; it <em>operates the device</em>. Want to turn
+  a pin on? Write the right number to the pin's address. That's the whole trick.</p>
+
+  <pre><code>your C code writes a number ...
+        │
+        ▼
+   address 0x60004008  ──(the bus routes this to the GPIO hardware)──▶  pin goes HIGH  ──▶  LED on</code></pre>
+
+  <p>So “controlling hardware” reduces to “reading and writing specific addresses.” Now we
+  just need a way to do that from C.</p>
+
+  <h3>First, how a GPIO pin actually works</h3>
+
+  <p>Our example device is a <strong>GPIO pin</strong>, so let's get the physical picture before
+  any code. A pin is simply an electrical connection between the chip and the outside world. At
+  any moment it sits at one of two <em>levels</em>:</p>
+  <ul>
+    <li><strong>HIGH</strong> — a small positive voltage (about 3.3 volts on this chip).</li>
+    <li><strong>LOW</strong> — zero volts (ground).</li>
+  </ul>
+  <p>And a pin can work in one of two directions:</p>
+  <ul>
+    <li>As an <strong>output</strong>, the chip <em>drives</em> the pin high or low. Connect an
+    LED and “high” lets current flow, so the LED lights; “low” turns it off. <strong>Blinking an
+    LED is literally toggling a pin: high, low, high, low.</strong></li>
+    <li>As an <strong>input</strong>, the chip <em>reads</em> whether the pin is high or low —
+    for example a button that connects the pin to 3.3 V when pressed.</li>
+  </ul>
+  <p>Everything else in this chapter is just flipping the right bits in the GPIO registers to
+  do those things — which brings us to one small piece of bit-twiddling used all over the code.</p>
+
+  <h3>Picking one pin: bits and shifting</h3>
+
+  <p>A register is 32 bits wide, and — very conveniently — <strong>each pin is one bit</strong>:
+  pin 0 is bit 0, pin 8 is bit 8, and so on. So to act on a single pin, we need a number with
+  <em>just that one bit</em> set to 1. The shift operator <code>&lt;&lt;</code> builds exactly
+  that. <code>1u &lt;&lt; pin</code> means “take the number 1 and slide it left by
+  <code>pin</code> positions”:</p>
+
+  <pre><code>            bit #  ... 9 8 7 6 5 4 3 2 1 0
+
+  1u &lt;&lt; 0   =      ... 0 0 0 0 0 0 0 0 0 1     (bit 0)
+  1u &lt;&lt; 3   =      ... 0 0 0 0 0 0 1 0 0 0     (bit 3)
+  1u &lt;&lt; 8   =      ... 1 0 0 0 0 0 0 0 0 0     (bit 8  -&gt;  pin 8)</code></pre>
+
+  <p>So <code>1u &lt;&lt; 8</code> is “the number that has only bit 8 set.” Writing it to a GPIO
+  register acts on pin 8 and nothing else. (The <code>u</code> just marks the 1 as an unsigned
+  number.) Keep this in your pocket — <code>1u &lt;&lt; pin</code> simply means “select this one
+  pin,” and it appears throughout the code below.</p>
+
+  <div class="box note">
+    <span class="tag">Does 32 bits mean 32 pins?</span>
+    One 32-bit register can cover up to 32 pins (one bit each) — but the ESP32-C3 actually has
+    <strong>22 pins</strong> (GPIO0–GPIO21), so only bits 0–21 are used. Also, “GPIO” isn't a
+    single register: it's a <em>block</em> of several 32-bit registers that share this
+    one-bit-per-pin layout (one for output levels, one for which pins are outputs, one for
+    reading inputs, plus the set/clear shortcuts). Chips with more than 32 pins simply add a
+    second register (<code>GPIO_OUT1</code>, …) for the rest.
+  </div>
+
+  <h3>The complete code</h3>
+
+  <p>The chapter's code lives in two files. <code>lib/esp32c3.h</code> gives readable names
+  to the hardware registers we use and defines two small helpers; <code>kernel/main.c</code>
+  is the GPIO driver plus the blink loop. Here they both are in full — skim them now; then
+  we'll read <strong>both, line by line</strong> (the header first, since it's the
+  foundation).</p>
+
+  <p><strong>lib/esp32c3.h</strong></p>
+
+  <pre><code>#ifndef EMBER_ESP32C3_H
+#define EMBER_ESP32C3_H
+#include &lt;stdint.h&gt;
+
+/* MMIO accessors: a register is a fixed address whose reads/writes act on hardware. */
+static inline void     mmio_write(uint32_t addr, uint32_t val) { *(volatile uint32_t *)addr = val; }
+static inline uint32_t mmio_read (uint32_t addr)               { return *(volatile uint32_t *)addr; }
+
+/* ---- GPIO (the pins) ---- */
+#define GPIO_BASE                 0x60004000u
+#define GPIO_OUT_W1TS_REG         (GPIO_BASE + 0x008u)  /* write 1s -&gt; pins HIGH     */
+#define GPIO_OUT_W1TC_REG         (GPIO_BASE + 0x00Cu)  /* write 1s -&gt; pins LOW      */
+#define GPIO_ENABLE_W1TS_REG      (GPIO_BASE + 0x024u)  /* write 1s -&gt; enable output */
+#define GPIO_FUNC_OUT_SEL_CFG(n)  (GPIO_BASE + 0x554u + (n) * 4u)
+#define GPIO_SIG_OUT_GPIO         128u
+
+/* ---- IO MUX (the pad settings) ---- */
+#define IO_MUX_BASE               0x60009000u
+#define IO_MUX_GPIO_REG(n)        (IO_MUX_BASE + 4u * ((n) + 1u))
+#define IO_MUX_MCU_SEL_S          12u
+#define IO_MUX_FUN_DRV_S          10u
+
+/* ---- Watchdogs ---- */
+#define RTC_CNTL_BASE             0x60008000u
+#define RTC_WDTCONFIG0_REG        (RTC_CNTL_BASE + 0x090u)
+#define RTC_WDTWPROTECT_REG       (RTC_CNTL_BASE + 0x0A8u)
+#define RTC_WDT_WKEY              0x50D83AA1u
+#define RTC_SWD_CONF_REG          (RTC_CNTL_BASE + 0x0ACu)
+#define RTC_SWD_WPROTECT_REG      (RTC_CNTL_BASE + 0x0B0u)
+#define RTC_SWD_WKEY              0x8F1D312Au
+#define RTC_SWD_AUTO_FEED_EN      (1u &lt;&lt; 31)
+#define TIMG0_BASE                0x6001F000u
+#define TIMG0_WDTCONFIG0_REG      (TIMG0_BASE + 0x048u)
+#define TIMG0_WDTWPROTECT_REG     (TIMG0_BASE + 0x064u)
+#define TIMG_WDT_WKEY             0x50D83AA1u
+
+#endif</code></pre>
+
+  <p><strong>kernel/main.c</strong></p>
+
+  <pre><code>#include "esp32c3.h"
+
+/* Which pin drives the LED. (On some boards the onboard "LED" is an addressable
+ * RGB type that a plain HIGH/LOW won't blink — wire a plain LED to a free pin.) */
+#define LED_GPIO 8u
+
+/* Crude busy-wait. 'volatile' stops the compiler deleting the empty loop.
+ * Not accurate timing — we just need a visible blink. Real delays come with the timer. */
+static void delay(volatile uint32_t loops)
+{
+    while (loops--) {
+        __asm__ volatile("");
+    }
+}
+
+/* Turn off every watchdog the ROM bootloader armed. Each sits behind a
+ * write-protect key: write the magic key to unlock, change the config, re-lock. */
+static void watchdogs_disable(void)
+{
+    /* RTC watchdog */
+    mmio_write(RTC_WDTWPROTECT_REG, RTC_WDT_WKEY);
+    mmio_write(RTC_WDTCONFIG0_REG, 0u);            /* disable all stages */
+    mmio_write(RTC_WDTWPROTECT_REG, 0u);           /* re-lock */
+
+    /* RTC "super" watchdog: set auto-feed so it can never time out. */
+    mmio_write(RTC_SWD_WPROTECT_REG, RTC_SWD_WKEY);
+    mmio_write(RTC_SWD_CONF_REG, mmio_read(RTC_SWD_CONF_REG) | RTC_SWD_AUTO_FEED_EN);
+    mmio_write(RTC_SWD_WPROTECT_REG, 0u);
+
+    /* Timer Group 0 main watchdog */
+    mmio_write(TIMG0_WDTWPROTECT_REG, TIMG_WDT_WKEY);
+    mmio_write(TIMG0_WDTCONFIG0_REG, 0u);
+    mmio_write(TIMG0_WDTWPROTECT_REG, 0u);
+}
+
+/* Configure one pin as a GPIO output. Three layers on the C3:
+ *   pad (IO MUX)  -&gt;  GPIO matrix (signal routing)  -&gt;  GPIO_OUT register. */
+static void gpio_config_output(uint32_t pin)
+{
+    /* 1) Pad: select the plain-GPIO function and a default drive strength. */
+    mmio_write(IO_MUX_GPIO_REG(pin),
+               (1u &lt;&lt; IO_MUX_MCU_SEL_S) | (2u &lt;&lt; IO_MUX_FUN_DRV_S));
+
+    /* 2) Matrix: route the GPIO_OUT register bit for this pin straight to the pad. */
+    mmio_write(GPIO_FUNC_OUT_SEL_CFG(pin), GPIO_SIG_OUT_GPIO);
+
+    /* 3) Enable the output driver for this pin. */
+    mmio_write(GPIO_ENABLE_W1TS_REG, 1u &lt;&lt; pin);
+}
+
+static void gpio_set(uint32_t pin)   { mmio_write(GPIO_OUT_W1TS_REG, 1u &lt;&lt; pin); }
+static void gpio_clear(uint32_t pin) { mmio_write(GPIO_OUT_W1TC_REG, 1u &lt;&lt; pin); }
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+    gpio_config_output(LED_GPIO);
+
+    for (;;) {
+        gpio_set(LED_GPIO);
+        delay(2000000);
+        gpio_clear(LED_GPIO);
+        delay(2000000);
+    }
+}</code></pre>
+
+  <p>Plenty looks cryptic — that's what the walk-through is for. We'll read the header first
+  (it's the foundation), then <code>main.c</code>.</p>
+
+  <h3>Part 1 — reading the header, <code>lib/esp32c3.h</code></h3>
+
+  <p>This file has two jobs: define the two MMIO helpers, and give readable names to the
+  registers we poke. Let's read it top to bottom.</p>
+
+  <p><strong>The include guard and <code>&lt;stdint.h&gt;</code>.</strong> The
+  <code>#ifndef … #define … #endif</code> wrapper is an <em>include guard</em> — a standard
+  trick so that if this header gets pulled into a file twice, its contents are only used
+  once. <code>#include &lt;stdint.h&gt;</code> brings in exact-width number types; we use
+  <code>uint32_t</code>, meaning “an unsigned 32-bit integer” — exactly the width of an
+  address, and of a register, on this chip.</p>
+
+  <p><strong>The two MMIO helpers</strong> — the heart of the file:</p>
+  <pre><code>static inline void     mmio_write(uint32_t addr, uint32_t val) { *(volatile uint32_t *)addr = val; }
+static inline uint32_t mmio_read (uint32_t addr)               { return *(volatile uint32_t *)addr; }</code></pre>
+  <p>To touch a specific address in C we use a <strong>pointer</strong> — a value that holds
+  an address (an “it's over there” note). <code>(volatile uint32_t *)addr</code> means “treat
+  <code>addr</code> as a pointer to a 32-bit value,” and the leading <code>*</code> means
+  “the value at that address.” So <code>mmio_write</code> stores a number at a device
+  address and <code>mmio_read</code> reads one back. (<code>static inline</code> just means
+  “private to this file, and small enough to paste in directly for speed” — safe to ignore.)</p>
+
+  <div class="box note">
+    <span class="tag">Why <code>volatile</code> matters</span>
+    The compiler speeds code up by skipping work it thinks is pointless — “you wrote here but
+    never read it back, so I'll drop the write,” or “you read this twice; I'll reuse the
+    value.” For ordinary memory that's fine. For a <em>device</em> address it's a disaster:
+    every read and write is a real hardware action. <code>volatile</code> tells the compiler
+    “this location is special — do <strong>exactly</strong> the reads and writes I wrote, in
+    order, and never optimize them away.”
+  </div>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    A normal variable is a note to yourself — rewrite it five times before reading and only
+    the last value matters. A <code>volatile</code> device address is a <strong>light
+    switch</strong>: each flip is a real event in the world. You can't skip flips just
+    because “the value ended up the same.”
+  </div>
+
+  <p><strong>The named constants.</strong> The rest of the file is <code>#define</code>s —
+  each just gives a friendly name to a register's address (or a useful value). A
+  <strong>register</strong> here is a hardware <em>control panel</em>: one address whose 32
+  bits each mean something specific (“pin 8 is an output,” “pin 8 is high”). The addresses
+  come from the chip's <strong>Technical Reference Manual (TRM)</strong>; we name them so the
+  code reads in English instead of hex. They fall into three groups.</p>
+
+  <p><strong>Group 1 — GPIO (the pins).</strong> “GPIO” stands for <em>general-purpose
+  input/output</em> — the chip's configurable pins.</p>
+  <pre><code>#define GPIO_BASE                 0x60004000u
+#define GPIO_OUT_W1TS_REG         (GPIO_BASE + 0x008u)
+#define GPIO_OUT_W1TC_REG         (GPIO_BASE + 0x00Cu)
+#define GPIO_ENABLE_W1TS_REG      (GPIO_BASE + 0x024u)
+#define GPIO_FUNC_OUT_SEL_CFG(n)  (GPIO_BASE + 0x554u + (n) * 4u)
+#define GPIO_SIG_OUT_GPIO         128u</code></pre>
+  <ul>
+    <li><code>GPIO_BASE</code> is where the GPIO control panel begins; the other registers
+    are written as “base + a small offset,” which keeps them grouped and readable. (The
+    <code>u</code> suffix just marks a number as unsigned.)</li>
+    <li>The three <code>W1TS</code>/<code>W1TC</code> registers are <em>write-1-to-set</em>
+    and <em>write-1-to-clear</em>: writing a number with one bit set changes <em>only</em>
+    that pin — drive it high, drive it low, or enable its output — leaving the others alone.
+    Because it's done in a single write, nothing can interrupt it half-finished (an
+    <em>atomic</em> change) — which matters once several things run at once, as we'll see in
+    the concurrency chapters.</li>
+    <li><code>GPIO_FUNC_OUT_SEL_CFG(n)</code> is a <strong>macro with a parameter</strong>:
+    give it a pin number <code>n</code> and it computes that pin's routing register (each
+    pin's register sits 4 bytes after the previous). <code>GPIO_SIG_OUT_GPIO</code> (128) is
+    the value meaning “connect the plain output register to this pin.”</li>
+  </ul>
+
+  <p><strong>Group 2 — IO MUX (the pad settings).</strong> A <strong>pad</strong> is the
+  chip's physical pin — the actual metal contact that wires out to the world. Each pad is
+  configurable: which internal signal it carries, how hard it drives, whether it's input or
+  output. The <strong>IO MUX</strong> (“input/output multiplexer” — a switchboard) is what
+  sets those choices, and these are its registers:</p>
+  <pre><code>#define IO_MUX_BASE               0x60009000u
+#define IO_MUX_GPIO_REG(n)        (IO_MUX_BASE + 4u * ((n) + 1u))
+#define IO_MUX_MCU_SEL_S          12u
+#define IO_MUX_FUN_DRV_S          10u</code></pre>
+  <ul>
+    <li><code>IO_MUX_GPIO_REG(n)</code> is another parameterized macro — it computes the
+    “pad” configuration register for pin <code>n</code>.</li>
+    <li>The <code>_S</code> names are <strong>bit positions</strong>. A register packs
+    several settings into different bits; <code>IO_MUX_MCU_SEL_S = 12</code> means “the
+    function-select setting starts at bit 12.” So <code>1 &lt;&lt; 12</code> places the value
+    1 into that setting. We'll use these in <code>main.c</code>.</li>
+  </ul>
+
+  <p><strong>Group 3 — watchdogs.</strong> A <strong>watchdog</strong> is a safety timer:
+  “if the program doesn't check in, assume it crashed and reset the chip.” The ROM bootloader
+  arms a few before handing control to us, so we'll need to switch them off. These names are
+  their registers, plus the magic <em>unlock keys</em> that protect them:</p>
+  <pre><code>#define RTC_CNTL_BASE             0x60008000u
+#define RTC_WDTCONFIG0_REG        (RTC_CNTL_BASE + 0x090u)
+#define RTC_WDTWPROTECT_REG       (RTC_CNTL_BASE + 0x0A8u)
+#define RTC_WDT_WKEY              0x50D83AA1u
+...                              (a "super" watchdog, and a timer-block watchdog, follow)</code></pre>
+  <p>There are three watchdogs (one in the always-on “RTC” clock block, a “super” one, and one inside a timer block).
+  Each <code>_WKEY</code> is a special number you must write to the watchdog's “write-protect”
+  companion register to <em>unlock</em> it before any change — a guard against accidental
+  writes. We'll see exactly how they're used next.</p>
+
+  <h3>Part 2 — reading the program, <code>kernel/main.c</code></h3>
+
+  <p>With the header understood, <code>main.c</code> reads easily. It opens by pulling in the
+  header and choosing the LED pin:</p>
+  <pre><code>#include "esp32c3.h"
+#define LED_GPIO 8u</code></pre>
+  <p><code>#include "esp32c3.h"</code> pastes in all those names and helpers.
+  <code>LED_GPIO</code> is simply which pin our LED is on (8 here — adjust to your board).</p>
+
+  <p><strong><code>delay</code> — a crude pause.</strong></p>
+  <pre><code>static void delay(volatile uint32_t loops)
+{
+    while (loops--) { __asm__ volatile(""); }
+}</code></pre>
+  <p>It just counts down, wasting time so the blink is slow enough to see. The
+  <code>volatile</code> marking — and the odd-looking empty instruction
+  <code>__asm__ volatile("")</code> — are there so the compiler doesn't “optimize away” the
+  loop for looking pointless; we actually want that wasted time. It's not accurate timing —
+  real delays arrive with the timer in Chapter 8.</p>
+
+  <p><strong><code>watchdogs_disable</code> — switch off the safety timers.</strong> Each
+  watchdog follows the same three-step dance, shown here for the first one:</p>
+  <pre><code>mmio_write(RTC_WDTWPROTECT_REG, RTC_WDT_WKEY);   /* 1. unlock with the magic key */
+mmio_write(RTC_WDTCONFIG0_REG, 0u);              /* 2. write 0 to turn it off     */
+mmio_write(RTC_WDTWPROTECT_REG, 0u);             /* 3. re-lock                    */</code></pre>
+  <p>Unlock it (write the magic key), disable it (write 0 to its config), re-lock it. The
+  function repeats this for all three watchdogs. Skip it, and the chip silently resets a few
+  seconds into the blink — a classic, baffling beginner bug. This is also our first real use
+  of <code>mmio_write</code>: every step is just “put a number on a register.”</p>
+
+  <p><strong><code>gpio_config_output</code> — make a pin an output.</strong> A signal passes
+  through three layers to reach a physical pin, so this writes three registers:</p>
+  <pre><code>mmio_write(IO_MUX_GPIO_REG(pin), (1u &lt;&lt; IO_MUX_MCU_SEL_S) | (2u &lt;&lt; IO_MUX_FUN_DRV_S)); /* 1 */
+mmio_write(GPIO_FUNC_OUT_SEL_CFG(pin), GPIO_SIG_OUT_GPIO);                              /* 2 */
+mmio_write(GPIO_ENABLE_W1TS_REG, 1u &lt;&lt; pin);                                          /* 3 */</code></pre>
+  <pre><code>   GPIO_OUT register  ──▶  routing matrix  ──▶  the pad  ──▶  physical pin
+      (3: enable)          (2: connect)         (1: GPIO mode)</code></pre>
+  <ol>
+    <li><strong>Pad:</strong> set the pad to plain-GPIO mode (the value 1 at bit position
+    <code>IO_MUX_MCU_SEL_S</code>) with a default drive strength (2 at
+    <code>IO_MUX_FUN_DRV_S</code>). The <code>|</code> just merges the two settings into one
+    number.</li>
+    <li><strong>Matrix:</strong> the GPIO matrix is a switchboard inside the chip that routes
+    internal signals to pads; here we tell it to connect the plain output register to this pad
+    (<code>GPIO_SIG_OUT_GPIO</code>).</li>
+    <li><strong>Enable:</strong> switch the output driver on for this pin.</li>
+  </ol>
+  <p>This function is a small <strong>driver</strong> — code that knows the exact registers a
+  device needs and hides them behind one friendly call. Don't memorize the registers; the
+  <em>pattern</em> is the lesson: read the TRM, write the few registers, wrap it in a
+  function.</p>
+
+  <p><strong><code>gpio_set</code> / <code>gpio_clear</code> — flip the pin.</strong></p>
+  <pre><code>static void gpio_set  (uint32_t pin) { mmio_write(GPIO_OUT_W1TS_REG, 1u &lt;&lt; pin); }
+static void gpio_clear(uint32_t pin) { mmio_write(GPIO_OUT_W1TC_REG, 1u &lt;&lt; pin); }</code></pre>
+  <p>These read at a glance now: <code>1u &lt;&lt; pin</code> is “the number with just our pin's
+  bit set” (from the bits primer earlier). Writing it to the <em>set</em> register drives that
+  pin high; writing it to the <em>clear</em> register drives it low. Each is a single write that
+  touches only our pin.</p>
+
+  <p><strong><code>kernel_main</code> — the blink.</strong></p>
+  <pre><code>void kernel_main(void)
+{
+    watchdogs_disable();
+    gpio_config_output(LED_GPIO);
+    for (;;) {                 /* forever */
+        gpio_set(LED_GPIO);    /* on  */
+        delay(2000000);
+        gpio_clear(LED_GPIO);  /* off */
+        delay(2000000);
+    }
+}</code></pre>
+  <p>Disable the watchdogs, set the pin up once, then loop forever: on, wait, off, wait. A
+  complete, working program — an LED blinking under an OS we wrote from nothing.</p>
+
+  <h3>Reading from hardware (inputs)</h3>
+
+  <p>So far we've only <em>written</em> to hardware. But talking goes both ways — often we need
+  to <em>read</em> something, like whether a button is pressed. That's where
+  <code>mmio_read</code> earns its keep. Pins have an <em>input</em> register that reflects
+  their current level; reading it and checking our pin's bit tells us the state. If we wanted
+  to read a button, it would look like this:</p>
+
+  <pre><code>/* Is the pin currently high?  (e.g. reading a button) */
+static int gpio_get(uint32_t pin)
+{
+    return (mmio_read(GPIO_IN_REG) &gt;&gt; pin) &amp; 1u;
+}</code></pre>
+
+  <p>(<code>GPIO_IN_REG</code> is the pins' input register — one more address from the TRM,
+  which we'd add to the header next to the others.) Two ideas here mirror the output side:</p>
+  <ul>
+    <li><strong>Testing a bit.</strong> Earlier we <em>set</em> a bit with
+    <code>1u &lt;&lt; pin</code>. To <em>check</em> a bit we use <code>&amp;</code> (bitwise
+    AND): <code>value &amp; (1u &lt;&lt; pin)</code> is non-zero only when that bit is set.
+    (Above, we shift the value down by <code>pin</code> and AND with 1 to get a clean 0 or 1.)</li>
+    <li><strong>Read-modify-write.</strong> To change just <em>part</em> of a register that
+    has no handy set/clear shortcut, you read the current value, flip the bits you want, and
+    write it back: <code>mmio_write(reg, mmio_read(reg) | bit)</code>. We already did exactly
+    this to turn on the “super” watchdog's auto-feed — it's three steps, which is precisely why
+    the one-write W1TS/W1TC registers are nicer when a device offers them.</li>
+  </ul>
+
+  <div class="box note">
+    <span class="tag">The pattern behind every driver</span>
+    This is the whole game: <strong>write a register to make something happen, read a register
+    to learn the state, and test or flip individual bits.</strong> Every peripheral on the chip
+    — the serial port, the timer, sensors — is driven by these same few moves, just with
+    different registers. Learn this and you can write a driver for anything the TRM documents.
+  </div>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux controls hardware exactly the same way underneath — reading and writing device
+    registers — but with more structure. Because it has an MMU, a driver first calls
+    <code>ioremap()</code> to map a device's physical registers into the kernel's address
+    space, then uses helpers like <code>readl()</code>/<code>writel()</code> (its
+    <code>mmio_read</code>/<code>mmio_write</code>). Drivers are organized by a formal
+    “driver model,” and many devices appear to user programs as files under
+    <code>/dev</code>, so an app can use a device without knowing any register details.
+    Same core idea — registers at addresses — wrapped in a lot more machinery.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 7 — Takeaways</h3>
+  <ul>
+    <li>Software controls hardware through <strong>memory-mapped I/O</strong>: writing a
+    number to a device's address makes physical things happen.</li>
+    <li>In C we reach an address with a <strong>pointer</strong>, and we must mark it
+    <strong><code>volatile</code></strong> so the compiler never optimizes away or reorders
+    real hardware accesses.</li>
+    <li>We wrap that in <code>mmio_read</code>/<code>mmio_write</code> — the foundation for
+    all hardware access.</li>
+    <li>A <strong>register</strong> is a hardware control panel of bits; the
+    <strong>TRM</strong> documents each one. We name addresses with <code>#define</code> for
+    readability.</li>
+    <li>A <strong>driver</strong> hides a device's register details behind clean functions
+    like <code>gpio_set(pin)</code>.</li>
+    <li><strong>Write-1-to-set/clear</strong> registers change one bit safely in a single
+    atomic write; <code>1u &lt;&lt; pin</code> selects a single pin's bit.</li>
+    <li>The <strong>watchdog</strong> must be disabled at startup, or it resets the chip
+    mid-run.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 8: <strong>Interrupts &amp; Exceptions</strong>, where the
+  hardware learns to <em>interrupt</em> the CPU — the mechanism behind timers, responsive
+  input, and ultimately multitasking.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 7 of 13 · a living book, written as we build.</p>
 </section>
 
 </div>
