@@ -8,7 +8,7 @@
   :root{
     --bg:#0f1115; --panel:#171a21; --ink:#e6e8ec; --muted:#9aa3b2;
     --accent:#ff8c42; --accent2:#5cc8ff; --line:#262b36; --code:#1b1f27;
-    --green:#7ee081; --maxw:760px;
+    --green:#7ee081; --violet:#c79bff; --maxw:760px;
   }
   *{box-sizing:border-box}
   html{scroll-behavior:smooth}
@@ -55,8 +55,10 @@
   .note{background:rgba(92,200,255,.07); border-color:rgba(92,200,255,.3)}
   .esp{background:rgba(255,140,66,.08); border-color:rgba(255,140,66,.35)}
   .analogy{background:rgba(126,224,129,.06); border-color:rgba(126,224,129,.28)}
+  .bigos{background:rgba(199,155,255,.07); border-color:rgba(199,155,255,.32)}
   .box .tag{font-size:12px; font-weight:700; letter-spacing:.6px; text-transform:uppercase; display:block; margin-bottom:6px}
   .note .tag{color:var(--accent2)} .esp .tag{color:var(--accent)} .analogy .tag{color:var(--green)}
+  .bigos .tag{color:var(--violet)}
   table{border-collapse:collapse; width:100%; margin:20px 0; font-size:14px}
   th,td{border:1px solid var(--line); padding:9px 12px; text-align:left; vertical-align:top}
   th{background:var(--code)}
@@ -81,7 +83,7 @@
     <li><a class="done" href="#ch3">From Source to Silicon: Compiler, Assembler, Linker</a></li>
     <li><a class="done" href="#ch4">Booting: Power-On to First Instruction</a></li>
     <li><a class="done" href="#ch5">The Linker Script &amp; the Memory Map</a></li>
-    <li><a class="soon">Assembly &amp; the Boot Code</a></li>
+    <li><a class="done" href="#ch6">Assembly &amp; the Boot Code</a></li>
     <li><a class="soon">Talking to Hardware: MMIO &amp; Drivers</a></li>
     <li><a class="soon">Interrupts &amp; Exceptions</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
@@ -1276,6 +1278,272 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
   symbols from this chapter to turn a bare CPU into one that can run C.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 5 of 13 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch6">
+  <div class="kicker">Chapter 6</div>
+  <h2>Assembly &amp; the Boot Code</h2>
+
+  <p>Chapter 4 ended with the ROM bootloader jumping to our entry point — and the warning
+  that the CPU lands there in a <em>bare</em> state. Chapter 5 placed everything in memory
+  and named the important spots. Now we write the code that runs at that very first
+  instant: the <strong>startup code</strong>. This is the most exciting moment in the
+  whole project — it's literally the first code of our OS.</p>
+
+  <h3>Why this part is in assembly</h3>
+
+  <p>We'll write almost the entire OS in C. But the very first instructions can't be C,
+  and here's the reason: C quietly assumes a <strong>stack</strong> exists — a small
+  scratch area it uses for function calls and local variables. At the instant the ROM
+  jumps to us, no stack is set up. So setting up the stack is one of our first jobs — and
+  we can't use C to do the thing C needs in order to run. So we drop to
+  <strong>assembly</strong> for a handful of instructions, just long enough to build the
+  environment C expects, then jump into C.</p>
+
+  <div class="box note">
+    <span class="tag">The job of the boot code</span>
+    Take a bare CPU and make it ready to run C: set up the stack, make sure globals have
+    their correct starting values, then hand off to our first C function.
+  </div>
+
+  <h3>A quick refresher: how to read assembly</h3>
+
+  <p>From Chapter 3, <strong>assembly</strong> is text where (roughly) one line is one CPU
+  instruction. And from Chapter 2, the CPU works in <strong>registers</strong> — tiny
+  named slots it computes with. The ones we'll use:</p>
+
+  <table>
+    <tr><th>Register</th><th>Its job here</th></tr>
+    <tr><td><code>zero</code></td><td>always holds 0</td></tr>
+    <tr><td><code>sp</code></td><td>stack pointer (top of the stack)</td></tr>
+    <tr><td><code>gp</code></td><td>global pointer (the anchor from Chapter 5)</td></tr>
+    <tr><td><code>a0</code>, <code>a1</code>, <code>a2</code></td><td>scratch — we use them to walk through memory</td></tr>
+    <tr><td><code>t0</code></td><td>a temporary value</td></tr>
+    <tr><td><code>ra</code></td><td>return address (where a function returns to)</td></tr>
+  </table>
+
+  <p>One more thing: an assembly file has <strong>three</strong> kinds of lines.</p>
+  <ul>
+    <li><strong>Instructions</strong> — real CPU operations (like <code>addi</code>). These
+    become machine code.</li>
+    <li><strong>Directives</strong> — lines starting with a dot (like <code>.global</code>).
+    These are notes to the <em>assembler</em>, not the CPU; they don't run.</li>
+    <li><strong>Labels</strong> — a name followed by <code>:</code> (like <code>_start:</code>).
+    A label just gives a name to "the address of the next thing" — a bookmark.</li>
+  </ul>
+
+  <h3>The vocabulary, in one place</h3>
+
+  <p>Every instruction it uses, so you have a glossary while reading the file and the
+  walk-through:</p>
+
+  <table>
+    <tr><th>Instruction</th><th>What it does</th></tr>
+    <tr><td><code>csrci CSR, bits</code></td><td>clear the given bits in a special “control” register</td></tr>
+    <tr><td><code>la reg, name</code></td><td>load the <em>address</em> of <code>name</code> into <code>reg</code></td></tr>
+    <tr><td><code>lw reg, offset(base)</code></td><td>load a 32-bit word from memory at <code>base+offset</code> into <code>reg</code></td></tr>
+    <tr><td><code>sw reg, offset(base)</code></td><td>store <code>reg</code>'s 32-bit value to memory at <code>base+offset</code></td></tr>
+    <tr><td><code>addi reg, src, n</code></td><td><code>reg = src + n</code> (add a small constant)</td></tr>
+    <tr><td><code>bgeu a, b, label</code></td><td>jump to <code>label</code> if <code>a ≥ b</code> (unsigned)</td></tr>
+    <tr><td><code>j label</code></td><td>jump to <code>label</code> (always)</td></tr>
+    <tr><td><code>call name</code></td><td>call a function: jump to it, saving the return spot in <code>ra</code></td></tr>
+  </table>
+
+  <p>And the dot-directives: <code>.section</code> (put following lines in a named
+  section), <code>.global</code> (export a name so the linker sees it), <code>.type</code>
+  / <code>.size</code> (metadata for tools), and <code>.option norelax</code> (briefly turn
+  off an optimization — explained at step 2).</p>
+
+  <h3>The complete boot code</h3>
+
+  <p>Here is the whole file. It's short. Skim it, then we'll take it apart step by step
+  (the comments number the steps).</p>
+
+  <pre><code>    .section .text.boot, "ax"   # put this code in the .text.boot section
+    .global _start              # make _start visible to the linker
+    .type   _start, @function
+_start:
+    # 1. Turn interrupts off until the kernel is ready.
+    csrci   mstatus, 0x8
+
+    # 2. Set up the global pointer (gp).
+    .option push
+    .option norelax
+    la      gp, __global_pointer$
+    .option pop
+
+    # 3. Set up the stack pointer — now C can run.
+    la      sp, _stack_top
+
+    # 4. Zero the .bss section  (the zero-start variables).
+    la      a0, _bss_start
+    la      a1, _bss_end
+1:  bgeu    a0, a1, 2f
+    sw      zero, 0(a0)
+    addi    a0, a0, 4
+    j       1b
+2:
+
+    # 5. Copy .data from its stored address to its run address.
+    la      a0, _data_lma
+    la      a1, _data_start
+    la      a2, _data_end
+3:  bgeu    a1, a2, 4f
+    lw      t0, 0(a0)
+    sw      t0, 0(a1)
+    addi    a0, a0, 4
+    addi    a1, a1, 4
+    j       3b
+4:
+
+    # 6. Jump into C. It should never return.
+    call    kernel_main
+5:  j       5b
+    .size   _start, . - _start</code></pre>
+
+  <div class="box note">
+    <span class="tag">It's all one function</span>
+    Everything in this file is a single function called <code>_start</code>: execution
+    begins at <code>_start:</code> and flows down to the bottom. The numbered labels
+    (<code>1:</code>, <code>2:</code> …) are just <strong>bookmarks inside</strong>
+    <code>_start</code> that the jumps aim at — not separate functions. The only separate
+    function is <code>kernel_main</code>, which <code>_start</code> calls at the very end.
+    (The <code>.size</code> line at the bottom literally says “<code>_start</code> is
+    everything from here to there.”)
+  </div>
+
+  <h3>Walk-through</h3>
+
+  <p><strong>The header.</strong> <code>.section .text.boot, "ax"</code> places this code in
+  the <code>.text.boot</code> section — the exact name our linker script pulled to the very
+  front with <code>KEEP</code> (Chapter 5), so <code>_start</code> ends up first.
+  <code>.global _start</code> exports the name so the linker's <code>ENTRY(_start)</code>
+  can find it. Then the label <code>_start:</code> marks where execution begins.</p>
+
+  <p><strong>Step 1 — turn interrupts off.</strong> An <em>interrupt</em> is the hardware
+  stopping the CPU to say "handle this now." We're not ready to handle anything yet, so an
+  interrupt would jump into chaos. <code>csrci mstatus, 0x8</code> clears the one bit
+  (called MIE, "machine interrupt enable") that allows interrupts — so: interrupts off.
+  (<code>mstatus</code> is a special control register; <code>0x8</code> is the bit's
+  position.)</p>
+
+  <p><strong>Step 2 — set up <code>gp</code>.</strong> <code>la gp, __global_pointer$</code>
+  loads the global-pointer anchor we defined in Chapter 5 into <code>gp</code>. It's wrapped
+  in <code>.option norelax</code> for a subtle reason: there's an optimization
+  ("relaxation") that rewrites instructions to use <code>gp</code> — but we're in the act of
+  <em>setting up</em> <code>gp</code>, so we switch that off for these two lines to avoid a
+  chicken-and-egg. (The takeaway: "this safely loads gp.")</p>
+
+  <p><strong>Step 3 — set up the stack.</strong> <code>la sp, _stack_top</code> points the
+  stack pointer at the top of the stack — the symbol the linker script set to the top of
+  RAM (Chapter 5). <strong>This is the line that makes C possible.</strong> The moment
+  <code>sp</code> is valid, the environment C needs starts to exist.</p>
+
+  <p><strong>Step 4 — zero the <code>.bss</code>.</strong> Recall <code>.bss</code> holds
+  globals that must start at 0, and the image stores no bytes for them — so we zero that
+  region ourselves, with a loop. The loop walks an address (<code>a0</code>) from
+  <code>_bss_start</code> to <code>_bss_end</code>, writing 0 at each step:</p>
+
+  <pre><code>    la   a0, _bss_start   # a0 = current address
+    la   a1, _bss_end     # a1 = stop here
+1:  bgeu a0, a1, 2f       # if a0 &gt;= a1, we're done -> jump to 2
+    sw   zero, 0(a0)      # write 0 to the 4 bytes at a0
+    addi a0, a0, 4        # move forward one word (4 bytes)
+    j    1b               # go back to the check (label 1)
+2:</code></pre>
+
+  <p>Two things to notice. <code>1:</code> and <code>2:</code> are <strong>numeric local
+  labels</strong> — lightweight bookmarks; <code>2f</code> means "label 2 <em>forward</em>"
+  and <code>1b</code> means "label 1 <em>back</em>." And this whole block is just a
+  familiar loop in disguise:</p>
+
+  <pre><code>for (p = _bss_start; p &lt; _bss_end; p++)
+    *p = 0;</code></pre>
+
+  <p><strong>Step 5 — copy <code>.data</code>.</strong> Same loop shape, but copying instead
+  of zeroing. Recall from Chapter 5 that a variable with a starting value has a
+  <em>stored</em> address (<code>_data_lma</code>) and a <em>run</em> address
+  (<code>_data_start</code>); here we copy from one to the other. The new instruction is
+  <code>lw</code> ("load word") to read, paired with <code>sw</code> to write. In C it's
+  simply a copy:</p>
+
+  <pre><code>src = _data_lma;  dst = _data_start;
+while (dst &lt; _data_end)
+    *dst++ = *src++;</code></pre>
+
+  <p>(In our RAM-only setup the stored and run addresses are the same, so this copies bytes
+  onto themselves — harmless, and exactly the code we'd need the moment we use flash.)</p>
+
+  <p><strong>Step 6 — into C.</strong> <code>call kernel_main</code> jumps to our first C
+  function (we'll write <code>kernel_main</code> in the next chapters) and remembers where
+  to return. This is the hand-off: stack ready, globals ready — we leave assembly behind
+  and enter comfortable C. <code>kernel_main</code> shouldn't ever return, but if it did,
+  <code>5: j 5b</code> ("jump to myself, forever") safely traps the CPU instead of letting
+  it run off into random memory.</p>
+
+  <p><strong>The last line.</strong> <code>.size _start, . - _start</code> is a directive,
+  not code — it records how big the <code>_start</code> function is. It computes the size as
+  <code>.</code> (the current address — the same "location counter" idea we met in the
+  linker script) minus <code>_start</code> (the function's start address). This is pure
+  metadata for debuggers and other tools; it produces no instructions.</p>
+
+  <h3>The whole story at a glance</h3>
+
+  <pre><code>_start:                      &lt;- ROM jumps here
+   disable interrupts          (not ready to handle them)
+   set up gp                   (fast global access)
+   set up sp  --------------   &lt;- THE moment C becomes possible
+   zero .bss   (loop)          (globals that start at 0)
+   copy .data  (loop)          (globals with starting values)
+   call kernel_main --------   &lt;- hand off to C
+   (trap forever if it returns)</code></pre>
+
+  <h3>The script and the boot code are partners</h3>
+
+  <p>Notice how every symbol from Chapter 5 shows up here doing real work:
+  <code>_stack_top</code> (the stack), <code>_bss_start</code>/<code>_bss_end</code> (the
+  zeroing range), <code>_data_lma</code>/<code>_data_start</code>/<code>_data_end</code>
+  (the copy), and <code>__global_pointer$</code> (<code>gp</code>). The linker script
+  <em>places and names</em>; the boot code <em>reads those names</em> to set things up.
+  Neither makes sense alone — that's the partnership.</p>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux boots the same shape. It, too, starts in a small piece of architecture-specific
+    assembly (in files with names like <code>head.S</code>) that sets up an initial stack
+    and clears its <code>.bss</code> — exactly like ours. Then it does the extra work a big
+    system needs: because it has an MMU, it builds initial page tables and switches on
+    virtual memory, prepares each CPU, and reads the settings the bootloader handed it. Only
+    then does it call its main C function — <code>start_kernel()</code>, which is Linux's
+    <code>kernel_main</code>. Same pattern (assembly stub → prepare the machine → jump to
+    C), just with many more steps.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 6 — Takeaways</h3>
+  <ul>
+    <li>The first instructions must be <strong>assembly</strong>, because C needs a
+    <strong>stack</strong> and nothing has set one up yet.</li>
+    <li>An assembly file has <strong>instructions</strong> (run on the CPU),
+    <strong>directives</strong> (notes to the assembler, start with a dot), and
+    <strong>labels</strong> (named addresses).</li>
+    <li>The boot code: <strong>disable interrupts → set up <code>gp</code> → set up the
+    stack → zero <code>.bss</code> → copy <code>.data</code> → call C</strong>.</li>
+    <li>Setting the <strong>stack pointer</strong> is the moment C becomes possible.</li>
+    <li>The <code>.bss</code> and <code>.data</code> steps are just <strong>loops</strong>
+    over memory — the same loops you'd write in C.</li>
+    <li>The boot code lives off the <strong>symbols</strong> the linker script defined — the
+    two files are partners.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 7: <strong>Talking to Hardware: MMIO &amp; Drivers</strong>,
+  where, now that C is running, we make the chip <em>do</em> something physical — turning a
+  pin on and off by writing to an address.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 6 of 13 · a living book, written as we build.</p>
 </section>
 
 </div>
