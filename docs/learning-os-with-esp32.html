@@ -85,6 +85,8 @@
     <li><a class="done" href="#ch5">The Linker Script &amp; the Memory Map</a></li>
     <li><a class="done" href="#ch6">Assembly &amp; the Boot Code</a></li>
     <li><a class="done" href="#ch7">Talking to Hardware: MMIO &amp; Drivers</a></li>
+    <li><a class="done" href="#ch8">The Serial Console (UART &amp; printf)</a></li>
+    <li><a class="done" href="#ch9">Building &amp; Running (Toolchain, Makefile, Flash)</a></li>
     <li><a class="soon">Interrupts &amp; Exceptions</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
@@ -239,6 +241,20 @@
 
   <hr>
 
+  <h3>What you'll need to follow along</h3>
+
+  <p>This book builds for one specific board: the <strong>ESP32-C3-DevKitM-1</strong> — a
+  couple of dollars, with an LED, buttons, and a USB cable to your computer. If you have a
+  <em>different</em> ESP32-C3 board you can still follow along; only small board specifics
+  differ (the serial device name, the onboard LED type, a few pin numbers), and we'll flag
+  those as they come up.</p>
+
+  <p>On the software side you'll need three tools: the <strong>RISC-V compiler</strong>,
+  <strong>esptool</strong> (to flash the chip), and a <strong>serial monitor</strong> (to see
+  output). We install and use them in Chapter 9 — for now, just know they're ordinary tools you
+  add to your computer, not part of the OS we build. No prior embedded experience is assumed: if
+  you can write a little C, you can follow this.</p>
+
   <h3>Chapter 1 — Takeaways</h3>
   <ul>
     <li>An OS is the software layer between programs and hardware; its two big jobs are
@@ -257,7 +273,7 @@
   where we look at the actual CPU, its registers, the memory map, and what makes a
   microcontroller different from the computer on your desk.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 1 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 1 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -478,7 +494,7 @@
   follow your code on its journey from text you type into instructions the chip can run —
   meeting the compiler, assembler, and linker along the way.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 2 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 2 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -665,7 +681,7 @@
   happens in the first instants after power-on: how the chip's built-in startup code
   finds our image and hands control to the very first instruction of our OS.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 3 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 3 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -837,7 +853,7 @@
   where we decide exactly where every piece of our program lives in memory — the “packing
   list” this chapter kept referring to, written by us.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 4 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 4 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -967,6 +983,8 @@
   <p>Here is the <strong>complete</strong> linker script, comments and all. It looks
   dense at first glance, but every line belongs to one of the parts we walk through right
   afterward. Skim it now; it will make full sense by the end of the chapter.</p>
+
+  <p><strong>ld/ember.ld</strong></p>
 
   <pre><code>/*
  * ld/ember.ld — linker script for the ESP32-C3 (RAM-resident image).
@@ -1277,7 +1295,7 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
   we finally write <code>_start</code> — the first instructions of our OS — and use the
   symbols from this chapter to turn a bare CPU into one that can run C.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 5 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 5 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -1360,6 +1378,8 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
 
   <p>Here is the whole file. It's short. Skim it, then we'll take it apart step by step
   (the comments number the steps).</p>
+
+  <p><strong>arch/riscv32/boot.S</strong></p>
 
   <pre><code>    .section .text.boot, "ax"   # put this code in the .text.boot section
     .global _start              # make _start visible to the linker
@@ -1543,7 +1563,7 @@ while (dst &lt; _data_end)
   where, now that C is running, we make the chip <em>do</em> something physical — turning a
   pin on and off by writing to an address.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 6 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 6 of 15 · a living book, written as we build.</p>
 </section>
 
 <hr>
@@ -1673,9 +1693,10 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
 
   <pre><code>#include "esp32c3.h"
 
-/* Which pin drives the LED. (On some boards the onboard "LED" is an addressable
- * RGB type that a plain HIGH/LOW won't blink — wire a plain LED to a free pin.) */
-#define LED_GPIO 8u
+/* Which pin drives the LED. On the DevKitM-1, GPIO8's onboard "LED" is an
+ * addressable RGB that a plain HIGH/LOW won't blink, so we drive GPIO4 instead
+ * and wire a plain LED there (GPIO4 - resistor - LED - GND). */
+#define LED_GPIO 4u
 
 /* Crude busy-wait. 'volatile' stops the compiler deleting the empty loop.
  * Not accurate timing — we just need a visible blink. Real delays come with the timer. */
@@ -1848,9 +1869,11 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
   <p>With the header understood, <code>main.c</code> reads easily. It opens by pulling in the
   header and choosing the LED pin:</p>
   <pre><code>#include "esp32c3.h"
-#define LED_GPIO 8u</code></pre>
+#define LED_GPIO 4u</code></pre>
   <p><code>#include "esp32c3.h"</code> pastes in all those names and helpers.
-  <code>LED_GPIO</code> is simply which pin our LED is on (8 here — adjust to your board).</p>
+  <code>LED_GPIO</code> is which pin our LED is on. We use <strong>GPIO4</strong>: the
+  DevKitM-1's onboard “LED” on GPIO8 is an addressable RGB that won't blink with a plain on/off,
+  so we wire a plain LED to GPIO4 instead.</p>
 
   <p><strong><code>delay</code> — a crude pause.</strong></p>
   <pre><code>static void delay(volatile uint32_t loops)
@@ -1861,7 +1884,7 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
   <code>volatile</code> marking — and the odd-looking empty instruction
   <code>__asm__ volatile("")</code> — are there so the compiler doesn't “optimize away” the
   loop for looking pointless; we actually want that wasted time. It's not accurate timing —
-  real delays arrive with the timer in Chapter 8.</p>
+  real delays arrive with the timer in Chapter 9.</p>
 
   <p><strong><code>watchdogs_disable</code> — switch off the safety timers.</strong> Each
   watchdog follows the same three-step dance, shown here for the first one:</p>
@@ -1988,11 +2011,485 @@ static int gpio_get(uint32_t pin)
     mid-run.</li>
   </ul>
 
-  <p class="next">Next up — Chapter 8: <strong>Interrupts &amp; Exceptions</strong>, where the
-  hardware learns to <em>interrupt</em> the CPU — the mechanism behind timers, responsive
-  input, and ultimately multitasking.</p>
+  <p class="next">Next up — Chapter 8: <strong>The Serial Console (UART &amp; printf)</strong>,
+  where we give Ember a voice over the USB cable — our first window into a running OS, and our
+  first hardware test that needs no extra parts.</p>
 
-  <p class="foot">Learning OS with ESP32 · Chapter 7 of 13 · a living book, written as we build.</p>
+  <p class="foot">Learning OS with ESP32 · Chapter 7 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch8">
+  <div class="kicker">Chapter 8</div>
+  <h2>The Serial Console (UART &amp; printf)</h2>
+
+  <p>So far Ember can <em>do</em> things, but it can't <em>tell us</em> anything. The blink
+  in Chapter 7 needed an LED just to prove the chip was alive. In this chapter we give Ember a
+  <strong>voice</strong>: the ability to print text to your computer over the USB cable. This
+  is a turning point — a running OS you can talk to is a thousand times easier to build and
+  debug than a silent one. It's also our <strong>first hardware test that needs no extra
+  parts</strong> (no LED, no wires — just the cable that's already plugged in).</p>
+
+  <div class="box esp">
+    <span class="tag">Already proven on real silicon</span>
+    Everything in this chapter is code we flashed onto a real ESP32-C3 and watched run — it
+    printed <code>tick 0</code>, <code>tick 1</code>, … over the serial port. So as you read,
+    know it's not theory: this is the exact program running on the board.
+  </div>
+
+  <h3>What is a “serial console”?</h3>
+
+  <p>A <strong>console</strong> is just a text channel between a program and a human — like the
+  terminal window where text scrolls by. On a PC, <code>print</code> sends text to a console
+  the operating system already set up. We have no such luxury; we have to build the channel
+  ourselves, out of hardware. The simplest channel a microcontroller offers is a
+  <strong>serial</strong> connection: data sent <em>one bit at a time</em> over a single wire.</p>
+
+  <h3>How a UART works</h3>
+
+  <p>The hardware that does this is called a <strong>UART</strong> (Universal Asynchronous
+  Receiver/Transmitter). Give it a byte and it shifts that byte out <em>one bit at a time</em>
+  on its transmit line (<strong>TX</strong>); it receives bits on <strong>RX</strong>. There's
+  no separate clock wire — that's the “asynchronous” part — so both ends must simply agree on
+  the speed, called the <strong>baud rate</strong> (we use the classic <strong>115200</strong>
+  bits per second).</p>
+
+  <p>On the DevKitM-1, the chip's UART connects to a little <strong>USB-to-serial bridge</strong>
+  chip on the board, which turns those bits into USB your computer understands — appearing as
+  <code>/dev/ttyUSB0</code>. A terminal program then shows the bytes as text:</p>
+
+  <pre><code>  Ember          UART0 TX            USB-serial bridge          your PC
+  kprintf("tick") ─────────▶  (bits at 115200/s) ─────▶  /dev/ttyUSB0 ─▶ terminal shows: tick 0</code></pre>
+
+  <p>The good news: the ROM bootloader <em>already</em> set UART0 up (it's how <code>esptool</code>
+  talks to the chip), so we don't even have to configure it — we just hand it bytes.</p>
+
+  <h3>The transmit FIFO</h3>
+
+  <p>We can produce bytes far faster than a 115200-baud wire can send them, so the UART has a
+  small built-in queue called the <strong>TX FIFO</strong> (FIFO = “first in, first out”). We
+  drop bytes into the queue; the hardware shifts them out, oldest first, at the baud rate. Our
+  only job is: <em>if the queue has room, add a byte; if it's full, wait a moment.</em></p>
+
+  <pre><code>  uart_putc('H') ─▶ [ H e l l o . . . ] ─▶ hardware sends oldest first ─▶ TX wire
+                       the TX FIFO (128 bytes)</code></pre>
+
+  <p>A quick glossary before the code:</p>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td><strong>UART</strong></td><td>the hardware that sends/receives bytes one bit at a time</td></tr>
+    <tr><td><strong>TX / RX</strong></td><td>the transmit / receive lines</td></tr>
+    <tr><td><strong>baud</strong></td><td>bits per second both ends agree on (115200)</td></tr>
+    <tr><td><strong>FIFO</strong></td><td>a small first-in-first-out hardware queue of bytes</td></tr>
+  </table>
+
+  <h3>The code</h3>
+
+  <p>Two additions. First, the UART registers go in <code>lib/esp32c3.h</code> (more names from
+  the TRM, exactly like Chapter 7):</p>
+
+  <p><strong>lib/esp32c3.h</strong> — add this group alongside the others (before <code>#endif</code>)</p>
+
+  <pre><code>/* ---- UART0 (console) ---- */
+#define UART0_BASE         0x60000000u
+#define UART_FIFO_REG      (UART0_BASE + 0x00u)  /* write a byte here to send it       */
+#define UART_STATUS_REG    (UART0_BASE + 0x1Cu)
+#define UART_TXFIFO_CNT_S  16u    /* bits 16..25: how many bytes wait in the TX FIFO   */
+#define UART_TXFIFO_CNT_M  0x3FFu
+#define UART_TX_FIFO_SIZE  128u   /* TX FIFO depth */</code></pre>
+
+  <p>The driver and the tiny <code>printf</code> live in their <strong>own file</strong>,
+  <code>drivers/uart.c</code>, with a small header <code>drivers/uart.h</code> that the kernel
+  includes. Keeping drivers out of the kernel's entry point keeps <code>kernel_main</code>
+  small and the driver reusable — which is exactly why our project has a <code>drivers/</code>
+  directory. The header just declares what the driver offers to the rest of the OS:</p>
+
+  <pre><code>/* drivers/uart.h */
+void uart_putc(char c);             /* send one byte                      */
+void uart_puts(const char *s);      /* send a string ('\n' becomes CR+LF) */
+void kprintf(const char *fmt, ...); /* tiny printf: %c %s %d %u %x %%      */</code></pre>
+
+  <p>And the implementation, <code>drivers/uart.c</code> — the three declared functions are now
+  public; <code>uart_putu</code> stays <code>static</code> as a private helper:</p>
+
+  <p><strong>drivers/uart.c</strong></p>
+
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include &lt;stdarg.h&gt;   /* va_list — for our tiny printf */
+
+/* Send one byte: wait until the transmit FIFO has room, then push it in. */
+void uart_putc(char c)
+{
+    while (((mmio_read(UART_STATUS_REG) &gt;&gt; UART_TXFIFO_CNT_S) &amp; UART_TXFIFO_CNT_M)
+           &gt;= UART_TX_FIFO_SIZE)
+        ; /* TX FIFO full — wait for the hardware to drain a byte */
+    mmio_write(UART_FIFO_REG, (uint32_t)(unsigned char)c);
+}
+
+/* Send a string. Terminals expect carriage-return + line-feed, so expand '\n'. */
+void uart_puts(const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '\n')
+            uart_putc('\r');
+        uart_putc(*s);
+    }
+}
+
+/* Print an unsigned integer in base 10 or 16. (Private helper.) */
+static void uart_putu(unsigned int value, unsigned int base)
+{
+    char digits[11];
+    int i = 0;
+    do {                                   /* peel off digits, least-significant first */
+        unsigned int d = value % base;
+        digits[i++] = (char)(d &lt; 10 ? '0' + d : 'a' + (d - 10));
+        value /= base;
+    } while (value);
+    while (i &gt; 0)                          /* ...then emit them in the right order */
+        uart_putc(digits[--i]);
+}
+
+/* A tiny printf: understands %c %s %d %u %x and %%. */
+void kprintf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') {
+            if (*fmt == '\n') uart_putc('\r');
+            uart_putc(*fmt);
+            continue;
+        }
+        fmt++;                             /* skip the '%' */
+        switch (*fmt) {
+        case 'c': uart_putc((char)va_arg(ap, int));        break;
+        case 's': uart_puts(va_arg(ap, const char *));     break;
+        case 'u': uart_putu(va_arg(ap, unsigned int), 10); break;
+        case 'x': uart_putu(va_arg(ap, unsigned int), 16); break;
+        case 'd': {
+            int v = va_arg(ap, int);
+            if (v &lt; 0) { uart_putc('-'); uart_putu((unsigned int)(-v), 10); }
+            else       {                 uart_putu((unsigned int) v,  10); }
+            break;
+        }
+        case '%': uart_putc('%');                          break;
+        default:  uart_putc('%'); uart_putc(*fmt);         break;
+        }
+    }
+    va_end(ap);
+}</code></pre>
+
+  <p>The kernel just includes the header (<code>#include "uart.h"</code>) and calls those
+  functions — it never sees a UART register. <code>kernel_main</code> now speaks:</p>
+  <p><strong>kernel/main.c</strong> — the updated <code>kernel_main</code> (the rest of the file is unchanged from Chapter 7, plus <code>#include "uart.h"</code>)</p>
+  <pre><code>void kernel_main(void)
+{
+    watchdogs_disable();
+    gpio_config_output(LED_GPIO);
+
+    uart_puts("\n\n=== Ember OS — M1: serial console ===\n");
+    kprintf("Hello! We booted ourselves and can now talk over UART.\n");
+
+    unsigned int n = 0;
+    for (;;) {
+        gpio_set(LED_GPIO);          /* if an LED is wired to GPIO4, it also lights */
+        kprintf("tick %u\n", n++);
+        delay(16000000);
+        gpio_clear(LED_GPIO);
+        delay(16000000);
+    }
+}</code></pre>
+
+  <h3>Walk-through</h3>
+
+  <p><strong><code>uart_putc</code> — send one byte.</strong> This is the only function that
+  truly touches the UART; everything else builds on it. The condition looks busy but says one
+  simple thing: <em>read the status register, pull out the “how many bytes are waiting” count
+  (bits 16–25, using the shift-and-mask trick from Chapter 7), and if the FIFO is full, spin
+  until it isn't.</em> Then write the byte to <code>UART_FIFO_REG</code> — and the hardware
+  takes it from there. (Waiting in a spin loop like this is called <em>polling</em>; later, with
+  interrupts, we'll learn a way that doesn't waste the CPU.)</p>
+
+  <p><strong><code>uart_puts</code> — send a string.</strong> Just call <code>uart_putc</code>
+  for each character until the terminating zero. The one subtlety: terminals advance to a new
+  line only on a carriage-return + line-feed pair, so whenever we see <code>'\n'</code> we send
+  a <code>'\r'</code> first. (That's why a forgotten <code>\r</code> makes output stair-step
+  down the screen.)</p>
+
+  <p><strong><code>uart_putu</code> — print a number.</strong> Computers give us a number's
+  digits <em>backwards</em>: repeatedly taking “value mod base” yields the <em>last</em> digit
+  first. So we stash digits in a small buffer as we peel them off, then print the buffer in
+  reverse. <code>base</code> 10 gives decimal; 16 gives hex (with <code>a–f</code> for 10–15).
+  This is the first time we've needed a scratch array and a loop with real logic — a tiny taste
+  of writing a standard-library function ourselves, since we have no library.</p>
+
+  <p><strong><code>kprintf</code> — a tiny printf.</strong> This is a <em>variadic</em> function:
+  one that takes a variable number of arguments (like the real <code>printf</code>). The
+  <code>...</code> in the signature and the <code>va_list</code>/<code>va_start</code>/<code>va_arg</code>/<code>va_end</code>
+  machinery (from <code>&lt;stdarg.h&gt;</code>, a compiler-provided header) are the standard way
+  to walk those extra arguments one by one. We scan the format string; ordinary characters print
+  as-is, and after a <code>%</code> we read the next argument and print it in the requested form.
+  It's small, but it's enough to print numbers and strings — which is most of what debugging
+  needs.</p>
+
+  <p><strong><code>kernel_main</code> — Ember speaks.</strong> Print a banner once, then loop
+  forever printing an incrementing <code>tick</code> (and toggling GPIO4, so a wired LED blinks
+  in step). Each <code>tick</code> on your screen is proof the CPU is alive and running our
+  code — a heartbeat we can see.</p>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux has the exact same need very early in boot, before any user-facing console exists:
+    its kernel-internal print function is <code>printk()</code>, and in early boot it writes
+    straight to a serial port driver — essentially a bigger <code>uart_putc</code>. That early
+    serial console is how kernel developers debug boot problems to this day. Later, Linux builds
+    the full <em>tty</em> layer and the consoles you actually log into on top — but underneath
+    the first words out of a booting kernel travel the same path ours do: bytes into a UART.
+  </div>
+
+  <h3>What it looks like running</h3>
+
+  <p>We build, flash, and watch this in the very next chapter (Building &amp; Running) — it's
+  where the toolchain and Makefile come in. Once you do, you'll see the banner followed by
+  <code>tick 0</code>, <code>tick 1</code>, … scrolling by, and <em>that</em> is your OS running
+  on real silicon and talking to you.</p>
+
+  <hr>
+
+  <h3>Chapter 8 — Takeaways</h3>
+  <ul>
+    <li>A <strong>serial console</strong> is a text channel we build from hardware to give the OS
+    a voice — essential for building and debugging everything that follows.</li>
+    <li>A <strong>UART</strong> sends bytes one bit at a time over a wire (TX/RX) at an agreed
+    <strong>baud</strong> rate (115200); a USB-serial bridge carries it to your PC.</li>
+    <li>We send a byte by writing it to the UART's <strong>TX FIFO</strong> once there's room —
+    a <em>polling</em> loop for now.</li>
+    <li><code>uart_putc</code> is the one hardware-touching function; <code>uart_puts</code>,
+    <code>uart_putu</code>, and <code>kprintf</code> are built on top — including writing our own
+    number-formatting and a <strong>variadic</strong> <code>printf</code> from scratch (no
+    library).</li>
+    <li>This was our <strong>first no-parts hardware test</strong>: flash, open a serial monitor,
+    watch the <code>tick</code>s — proof the OS runs on real silicon.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 9: <strong>Building &amp; Running</strong> — the toolchain, the
+  Makefile that ties our files into one image, the project layout, and how to flash this and watch
+  it run over the serial port.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 8 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch9">
+  <div class="kicker">Chapter 9</div>
+  <h2>Building &amp; Running: Toolchain, Makefile, Flash</h2>
+
+  <p>We've now written a boot file, a linker script, register definitions, a GPIO driver, and a
+  UART console — scattered across several files. But how do those <em>become</em> one program
+  running on the chip? This chapter is the practical glue: the <strong>tools</strong> you install,
+  the <strong>Makefile</strong> that ties everything into one image, the <strong>project
+  layout</strong>, and how to <strong>flash and run</strong> it — finally watching Ember speak over
+  the serial port. It's the one chapter about plumbing rather than OS concepts, and build systems
+  are a deep topic of their own, so we cover just enough to get you building.</p>
+
+  <h3>What you need</h3>
+  <p>Three tools. (This book assumes a Linux host; macOS/Windows use the same tools with different
+  install steps.)</p>
+  <table>
+    <tr><th>Tool</th><th>What it's for</th><th>Install (Ubuntu/Debian)</th></tr>
+    <tr><td>RISC-V GCC</td><td>cross-compile our code for the chip (Chapter 3)</td><td><code>sudo apt install gcc-riscv64-unknown-elf</code></td></tr>
+    <tr><td>esptool</td><td>package the ELF into a chip image, and flash it</td><td><code>pip install esptool</code></td></tr>
+    <tr><td>serial monitor</td><td>watch the chip's output (Chapter 8)</td><td>included with esptool (<code>pyserial</code>)</td></tr>
+  </table>
+  <p>As Chapter 3 noted, these aren't part of our OS — they're the pencil we write with. We don't
+  build them; we install them.</p>
+
+  <h3>The project layout</h3>
+  <p>Here's where every file lives. Each was introduced in the chapter noted; the tree grows as the
+  OS does.</p>
+  <pre><code>My_OS/
+├─ arch/riscv32/
+│  └─ boot.S        # startup: stack, .bss/.data, jump to C   (Chapter 6)
+├─ ld/
+│  └─ ember.ld      # the memory map / linker script          (Chapter 5)
+├─ lib/
+│  └─ esp32c3.h     # register definitions, from the TRM      (Chapters 7–8)
+├─ kernel/
+│  └─ main.c        # kernel_main + startup helpers           (Chapters 6–8)
+├─ drivers/
+│  ├─ uart.c        # the UART console driver                 (Chapter 8)
+│  └─ uart.h        # its interface                           (Chapter 8)
+└─ Makefile         # the build recipe                        (this chapter)</code></pre>
+  <p>(As we grow, more directories appear — for the scheduler, memory, and so on — the same shape
+  our design lays out.)</p>
+
+  <h3>What a build system is</h3>
+  <p>In Chapter 3 we walked the pipeline by hand: compile each source into an object file, link the
+  objects into an ELF, then package the ELF into a flashable image. Running those commands by hand
+  every time, for every file, is tedious and error-prone. A <strong>build system</strong> automates
+  it. We use <strong>Make</strong>: you write a <code>Makefile</code> listing <em>targets</em>
+  (things to build) and the <em>recipe</em> (commands) for each, and typing <code>make</code> runs
+  only what's needed.</p>
+
+  <div class="box note">
+    <span class="tag">Reading a Makefile</span>
+    A Makefile is a list of rules shaped like <code>target: prerequisites</code>, followed by a
+    recipe. Two things trip up beginners: (1) each recipe line <strong>must start with a real TAB</strong>,
+    never spaces; (2) the cryptic symbols are “automatic variables” — <code>$@</code> is the target,
+    <code>$&lt;</code> is the first prerequisite, <code>$^</code> is all of them. That's enough to
+    read ours.
+  </div>
+
+  <p>Our <code>Makefile</code>:</p>
+  <pre><code># Ember — ESP32-C3 build
+CROSS  ?= riscv64-unknown-elf-      # the cross-compiler prefix
+CC      = $(CROSS)gcc
+
+# ESP32-C3 ISA + ABI.  (GCC 12+ needs -march=rv32imc_zicsr_zifencei instead.)
+ARCH    = -march=rv32imc -mabi=ilp32
+
+CFLAGS  = $(ARCH) -Os -g -ffreestanding -nostdlib -nostartfiles \
+          -Wall -Wextra -ffunction-sections -fdata-sections -Ilib -Idrivers
+LDFLAGS = $(ARCH) -nostdlib -nostartfiles -Wl,--gc-sections -Wl,-T,ld/ember.ld
+
+OBJS    = arch/riscv32/boot.o kernel/main.o drivers/uart.o
+ESPTOOL = python3 -m esptool
+PORT   ?= /dev/ttyUSB0
+
+all: ember.bin
+
+%.o: %.S
+	$(CC) $(CFLAGS) -c $&lt; -o $@
+%.o: %.c
+	$(CC) $(CFLAGS) -c $&lt; -o $@
+
+ember.elf: $(OBJS)
+	$(CC) $(LDFLAGS) $^ -o $@
+
+ember.bin: ember.elf
+	$(ESPTOOL) --chip esp32c3 elf2image --flash_size 4MB -o $@ $&lt;
+
+flash: ember.bin
+	$(ESPTOOL) --chip esp32c3 --port $(PORT) write_flash 0x0 $&lt;
+
+clean:
+	rm -f $(OBJS) ember.elf ember.bin
+
+.PHONY: all flash clean</code></pre>
+
+  <p>Let's read it block by block.</p>
+
+  <p><strong>The variables (top).</strong> These are just named settings:</p>
+  <ul>
+    <li><code>CROSS</code> / <code>CC</code> — the toolchain prefix and the compiler, so
+    <code>CC</code> is <code>riscv64-unknown-elf-gcc</code>. (<code>?=</code> means “use this
+    value unless overridden,” so you can run <code>make CROSS=…</code>.)</li>
+    <li><code>ARCH</code> — the chip's instruction set and ABI (<code>rv32imc</code> /
+    <code>ilp32</code>, from Chapter 2). If your GCC is version 12 or newer, use
+    <code>-march=rv32imc_zicsr_zifencei</code> — newer GCC requires naming the CSR extension
+    explicitly.</li>
+    <li><code>CFLAGS</code> — the compile flags: optimize for size, <em>freestanding</em> (no
+    operating-system libraries — there is no OS!), all warnings on, and <code>-Ilib -Idrivers</code>
+    so <code>#include "esp32c3.h"</code> and <code>"uart.h"</code> are found. <code>LDFLAGS</code>
+    adds our linker script with <code>-T ld/ember.ld</code> (Chapter 5).</li>
+    <li><code>OBJS</code> — the object files to build, one per source: the boot code, the kernel,
+    and the UART driver. <code>PORT</code> — which serial device to flash to.</li>
+  </ul>
+
+  <p><strong><code>all: ember.bin</code></strong> — the default target (what plain
+  <code>make</code> builds): our flashable image.</p>
+
+  <p><strong>The pattern rules.</strong></p>
+  <pre><code>%.o: %.c
+	$(CC) $(CFLAGS) -c $&lt; -o $@</code></pre>
+  <p>Read: “to make any <code>.o</code> file, compile the matching <code>.c</code>.” Here the
+  automatic variables earn their keep — <code>$&lt;</code> is the source, <code>$@</code> is the
+  object being built. The twin <code>%.o: %.S</code> rule does the same for assembly. Together,
+  these two short rules build <em>every</em> source file in the project.</p>
+
+  <p><strong>Linking and packaging.</strong></p>
+  <ul>
+    <li><code>ember.elf: $(OBJS)</code> — to make the ELF, link all the objects
+    (<code>$^</code> = every prerequisite) together using our linker script.</li>
+    <li><code>ember.bin: ember.elf</code> — run <code>esptool elf2image</code> to wrap the ELF in
+    the chip's image format (Chapters 3–4).</li>
+  </ul>
+
+  <p><strong>The action targets.</strong> <code>flash</code> writes <code>ember.bin</code> onto
+  the chip; <code>clean</code> deletes the build outputs. <code>.PHONY</code> lists the targets
+  that aren't real files (<code>all</code>, <code>flash</code>, <code>clean</code>) so Make always
+  runs them instead of thinking they're already “up to date.”</p>
+
+  <h3>Build it</h3>
+  <pre><code>make</code></pre>
+  <p>You'll see each file compiled, then linked, then packaged into <code>ember.bin</code>. Run
+  <code>make</code> again and it does nothing — Make rebuilds only what changed.</p>
+
+  <h3>Flash it</h3>
+  <pre><code>make flash</code></pre>
+  <p>This writes our image to flash at offset 0 and resets the board, so the ROM loads and runs
+  Ember (Chapter 4's boot story). esptool auto-resets the board into download mode; if that ever
+  fails, hold <strong>BOOT</strong> while tapping <strong>RST/EN</strong>, then retry.</p>
+
+  <h3>Watch it run</h3>
+  <p>Open a serial monitor at 115200 baud, then press <strong>RST/EN</strong> on the board to
+  restart it and catch the banner:</p>
+  <pre><code>python3 -m serial.tools.miniterm --raw /dev/ttyUSB0 115200</code></pre>
+  <p>You should see:</p>
+  <pre><code>=== Ember OS — M1: serial console ===
+Hello! We booted ourselves and can now talk over UART.
+tick 0
+tick 1
+tick 2
+...</code></pre>
+  <p>That scrolling output <em>is</em> the operating system you built, from nothing, running on
+  real silicon and talking back to you. 🎉</p>
+
+  <div class="box esp">
+    <span class="tag">Your board may differ</span>
+    We target the <strong>ESP32-C3-DevKitM-1</strong>. On other boards: the serial device may be
+    <code>/dev/ttyACM0</code> instead of <code>/dev/ttyUSB0</code> (pass it as
+    <code>make flash PORT=/dev/ttyACM0</code>); the onboard LED may be a plain LED rather than the
+    DevKitM-1's addressable RGB; and the strapping pins differ. The code and build are identical —
+    only these board specifics change.
+  </div>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    The same idea scales up enormously. The Linux kernel is built by <strong>Kbuild</strong>, a
+    large Make-based system — you may have seen <code>make menuconfig</code> (choose what to include)
+    and <code>make</code> (build it). Many other projects use <strong>CMake</strong>, which generates
+    the build files. Different tools, same job ours does: turn a tree of source files into a runnable
+    image, rebuilding only what changed.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 9 — Takeaways</h3>
+  <ul>
+    <li>You need three external tools: <strong>RISC-V GCC</strong> (compile), <strong>esptool</strong>
+    (package + flash), and a <strong>serial monitor</strong> (watch). They're tools, not part of the OS.</li>
+    <li>The <strong>project layout</strong> gives every file a clear home (<code>arch/</code>,
+    <code>ld/</code>, <code>lib/</code>, <code>kernel/</code>, <code>drivers/</code>, …); the tree
+    grows with the OS.</li>
+    <li>A <strong>build system</strong> (Make) automates the compile → link → image pipeline;
+    <code>make</code> rebuilds only what changed. Recipe lines need a real <strong>TAB</strong>.</li>
+    <li><code>make</code> builds the image; <code>make flash</code> writes and runs it; a serial
+    monitor shows the output.</li>
+    <li>We target the <strong>DevKitM-1</strong>; other boards differ only in the serial device, LED,
+    and strapping pins.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 10: <strong>Interrupts &amp; Exceptions</strong>, where the
+  hardware learns to <em>interrupt</em> the CPU when something happens — the mechanism behind the
+  timer, responsive input, and ultimately multitasking. (It's also how we'll stop “wasting” the CPU
+  in spin loops like the one in <code>uart_putc</code>.)</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 9 of 15 · a living book, written as we build.</p>
 </section>
 
 </div>
