@@ -87,7 +87,7 @@
     <li><a class="done" href="#ch7">Talking to Hardware: MMIO &amp; Drivers</a></li>
     <li><a class="done" href="#ch8">The Serial Console (UART &amp; printf)</a></li>
     <li><a class="done" href="#ch9">Building &amp; Running (Toolchain, Makefile, Flash)</a></li>
-    <li><a class="soon">Interrupts &amp; Exceptions</a></li>
+    <li><a class="done" href="#ch10">Interrupts &amp; Exceptions</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
     <li><a class="soon">Synchronization</a></li>
@@ -1442,12 +1442,22 @@ _start:
   <code>.global _start</code> exports the name so the linker's <code>ENTRY(_start)</code>
   can find it. Then the label <code>_start:</code> marks where execution begins.</p>
 
+  <p><strong>A new kind of register: CSRs.</strong> The next steps touch something we haven't met
+  yet — a <strong>Control and Status Register</strong>, or <strong>CSR</strong>. These are a
+  <em>separate</em> bank of registers from the general-purpose ones in Chapter 2. Those
+  (<code>a0</code>, <code>sp</code>, …) hold the values your program computes with; CSRs instead
+  <em>configure and report the state of the CPU itself</em> — things like "are interrupts allowed?"
+  or "where is the trap handler?". You can't reach a CSR with an ordinary instruction; RISC-V has a
+  special family just for them: <code>csrr</code> reads one, <code>csrw</code> writes one, and
+  <code>csrci</code>/<code>csrs</code> clear/set individual bits. We'll meet several CSRs by name as
+  the OS grows — and use them heavily for interrupts in Chapter 10. The first one is
+  <code>mstatus</code>, the CPU's main status register.</p>
+
   <p><strong>Step 1 — turn interrupts off.</strong> An <em>interrupt</em> is the hardware
   stopping the CPU to say "handle this now." We're not ready to handle anything yet, so an
   interrupt would jump into chaos. <code>csrci mstatus, 0x8</code> clears the one bit
   (called MIE, "machine interrupt enable") that allows interrupts — so: interrupts off.
-  (<code>mstatus</code> is a special control register; <code>0x8</code> is the bit's
-  position.)</p>
+  (<code>0x8</code> is that bit's position within <code>mstatus</code>.)</p>
 
   <p><strong>Step 2 — set up <code>gp</code>.</strong> <code>la gp, __global_pointer$</code>
   loads the global-pointer anchor we defined in Chapter 5 into <code>gp</code>. It's wrapped
@@ -2490,6 +2500,667 @@ tick 2
   in spin loops like the one in <code>uart_putc</code>.)</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 9 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch10">
+  <div class="kicker">Chapter 10</div>
+  <h2>Interrupts &amp; Exceptions</h2>
+
+  <p>Until now our CPU has only ever done one thing at a time, in order. And whenever it had to
+  <em>wait</em>, it just spun in a loop doing nothing useful — the serial driver waited for the FIFO
+  that way, and the old blink counted down a <code>delay</code>. That wastes the CPU, and it means
+  the chip can't notice anything else while it waits.</p>
+
+  <p>An <strong>interrupt</strong> fixes this. It lets a piece of hardware tap the CPU on the
+  shoulder and say: "stop for a moment, deal with this, then go back to what you were doing." That
+  one idea is what lets a computer react quickly to the world — and, later, run several things at
+  once.</p>
+
+  <p>An <strong>exception</strong> is the same idea turned inward: it's what happens when the CPU
+  trips over a problem in the code it is running — for example, an illegal instruction.</p>
+
+  <h3>Two kinds of traps</h3>
+  <table>
+    <tr><th></th><th>Interrupt</th><th>Exception</th></tr>
+    <tr><td>Caused by</td><td>hardware, <em>outside</em> the running code (timer, a byte arriving, a button)</td><td>the <em>current instruction</em> going wrong (illegal instruction, bad memory access)</td></tr>
+    <tr><td>When</td><td><strong>asynchronous</strong> — any time</td><td><strong>synchronous</strong> — exactly at that instruction</td></tr>
+    <tr><td>After handling</td><td>resume the interrupted code</td><td>usually can't resume — report and stop</td></tr>
+  </table>
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    An <strong>interrupt</strong> is your phone ringing while you work — external, unpredictable;
+    you handle it and go back to what you were doing. An <strong>exception</strong> is tripping
+    over a step — your own action caused it, and you can't just "carry on" as if nothing happened.
+    The CPU calls both a <strong>trap</strong> and handles them the same way.
+  </div>
+
+  <h3>What the CPU does on a trap</h3>
+  <p>When a trap happens, the hardware automatically:</p>
+  <ol>
+    <li>records <strong>why</strong> in a CSR called <code>mcause</code>, and <strong>where</strong>
+    it was (the return address) in <code>mepc</code>;</li>
+    <li>turns interrupts <em>off</em> (so the handler isn't itself interrupted);</li>
+    <li>jumps to the <strong>trap vector</strong> — an address we put in the <code>mtvec</code> CSR.</li>
+  </ol>
+  <p>Our handler then runs, and a special instruction <code>mret</code> ("machine return") jumps
+  back to <code>mepc</code> and turns interrupts on again. So every trap has the same shape:</p>
+
+  <pre><code>  running code ─[trap]─▶ save registers ─▶ handler ─▶ restore registers ─[mret]─▶ resume
+                          (mepc = where we were; mcause = why)</code></pre>
+
+  <p>The two "save/restore registers" steps are ours to write — we'll see exactly why and how when we
+  build the handler. (Those register names — <code>mtvec</code>, <code>mcause</code>,
+  <code>mepc</code> — all begin with <code>m</code> for <em>machine mode</em>, the most privileged CPU
+  level, the one our kernel runs in.)</p>
+
+  <h3>What we'll build</h3>
+  <p>Handling the timer interrupt takes four small pieces. Here's the map, so you can see where each
+  part fits before we write any of it:</p>
+  <pre><code>  hardware raises a trap
+        │
+        ▼
+  arch/riscv32/trap.S    the vector table (where to jump) + save/restore registers
+        │
+        ▼
+  kernel/trap.c          install the vector, then decide:
+        │                  ├─ interrupt ─▶ drivers/timer.c   (the source — count the tick)
+        │                  └─ exception ─▶ panic + register dump
+        ▼
+  kernel/main.c          start everything, then sleep (wfi) until the next interrupt</code></pre>
+  <p>We build them in that spirit: first the part that <em>receives</em> a trap (the vector table and
+  handler), then the part that <em>causes</em> one (the timer), and finally we wire it all together in
+  <code>kernel_main</code>.</p>
+
+  <h3>What is <code>mtvec</code>?</h3>
+  <p><code>mtvec</code> ("machine trap vector") is a single CPU register that answers one question:
+  <em>"when a trap happens, where do I jump?"</em> That's all it is. We set it once at startup, and
+  from then on every interrupt and every exception sends the CPU to the address we put there.</p>
+
+  <h3>Two ways the CPU can use it</h3>
+  <p>RISC-V offers two modes, chosen by the lowest bits of <code>mtvec</code>.</p>
+
+  <p><strong>Direct mode</strong> — <em>every</em> trap jumps to the same one address:</p>
+  <pre><code>mtvec = 0x40380000
+
+  any trap ──▶ PC = 0x40380000 ──▶ one handler:
+                                      read mcause
+                                      "was it the timer? the UART? an exception?"
+                                      jump to the right code</code></pre>
+  <p>Simple: one door for everything, and software works out what happened.</p>
+
+  <p><strong>Vectored mode</strong> — each cause gets its <em>own</em> slot in a table:</p>
+  <pre><code>mtvec = 0x40380000   (start of a table)
+
+  0x40380000   slot 0   (exceptions)
+  0x40380004   slot 1
+  0x40380008   slot 2
+  ...
+  0x40380014   slot 5   ← the timer
+
+  on interrupt cause N:   PC = base + 4 × N</code></pre>
+  <p>So if the timer is cause 5, the CPU computes <code>0x40380000 + 4 × 5 = 0x40380014</code> and
+  jumps <em>straight</em> to slot 5 — it never has to read <code>mcause</code> to find the handler.
+  Each slot is 4 bytes: exactly enough for one jump instruction to the real handler.</p>
+
+  <p>Why offer vectored mode at all? Speed — it skips the software dispatch:</p>
+  <pre><code>  Direct:    trap → one handler → read mcause → choose(cause) → timer code
+  Vectored:  trap → CPU jumps straight to the timer slot → timer code</code></pre>
+
+  <h3>The ESP32-C3 fixes both of these in hardware</h3>
+  <p>On a textbook RISC-V chip we could choose direct mode. On the ESP32-C3 we can't — and we know
+  this not by guessing but by reading the chip's <strong>Technical Reference Manual</strong>, which
+  describes the <code>mtvec</code> fields exactly:</p>
+  <ul>
+    <li><strong>MODE</strong> — "Only vectored mode (0x1) is available." This field is
+    <em>read-only</em>: the core is always in vectored mode.</li>
+    <li><strong>BASE</strong> — "Higher 24 bits of the trap-vector base address, aligned to 256
+    bytes." Only the top 24 bits are kept, so the base must be a multiple of 256.</li>
+  </ul>
+  <p>These are fixed properties of the hardware, so we just design around them: put our table on a
+  256-byte boundary and leave the core in vectored mode. Valid vs invalid bases:</p>
+  <pre><code>  0x40380000   ✓   (a multiple of 256)
+  0x40380100   ✓
+  0x40380200   ✓
+
+  0x40380060   ✗   (not 256-aligned — the low byte isn't even stored)
+  0x40380080   ✗</code></pre>
+  <p>This is exactly why the TRM is the source of truth: choose a base that isn't 256-aligned and the
+  hardware silently keeps only the top 24 bits, leaving <code>mtvec</code> pointing somewhere you
+  never intended.</p>
+
+  <h3>Building the vector table and trap entry</h3>
+  <p>So we need two things in assembly: the <strong>table</strong> the hardware jumps into, and a
+  small <strong>entry routine</strong> that every slot in the table points to. Both live in
+  <code>arch/riscv32/trap.S</code>.</p>
+
+  <p>The table is 32 slots (one per cause, 0–31), and every slot is just a jump to the same routine,
+  <code>trap_entry</code>. We don't need a different handler per cause yet, so we let the C code work
+  out what happened — giving us the simplicity of "one handler" on top of the table the hardware
+  forces on us:</p>
+  <pre><code>_vector_table:          (must start on a 256-byte boundary)
+      j  trap_entry      slot 0    ← exceptions land here
+      j  trap_entry      slot 1
+      j  trap_entry      slot 2
+        ...              32 slots in all, every one jumping to trap_entry
+      j  trap_entry      slot 31</code></pre>
+
+  <p>Here is the complete file — copy it as <code>arch/riscv32/trap.S</code>, then we'll walk through
+  both halves:</p>
+  <p><strong>arch/riscv32/trap.S</strong></p>
+  <pre><code>/*
+ * arch/riscv32/trap.S — the trap vector table + the common entry routine.
+ * The ESP32-C3 forces vectored mode with a 256-byte-aligned base, so mtvec
+ * must point at a 256-byte-aligned TABLE of jumps, not directly at a handler.
+ */
+
+    .section .text.vectors, "ax"
+    .balign 0x100                 /* 256-byte aligned: required for the mtvec base */
+    .global _vector_table
+_vector_table:
+    .option push
+    .option norvc                 /* each slot must be exactly 4 bytes (no compression) */
+    .rept 32                      /* causes 0..31 all jump to the one handler */
+    j    trap_entry
+    .endr
+    .option pop
+
+    .section .text
+    .balign 4
+    .global trap_entry
+trap_entry:
+    addi sp, sp, -64              /* make room for 16 registers (16 x 4 = 64 bytes) */
+    sw   ra,  0(sp)
+    sw   t0,  4(sp)
+    sw   t1,  8(sp)
+    sw   t2, 12(sp)
+    sw   t3, 16(sp)
+    sw   t4, 20(sp)
+    sw   t5, 24(sp)
+    sw   t6, 28(sp)
+    sw   a0, 32(sp)
+    sw   a1, 36(sp)
+    sw   a2, 40(sp)
+    sw   a3, 44(sp)
+    sw   a4, 48(sp)
+    sw   a5, 52(sp)
+    sw   a6, 56(sp)
+    sw   a7, 60(sp)
+
+    call trap_handler             /* into C: decide what happened, handle it */
+
+    lw   ra,  0(sp)
+    lw   t0,  4(sp)
+    lw   t1,  8(sp)
+    lw   t2, 12(sp)
+    lw   t3, 16(sp)
+    lw   t4, 20(sp)
+    lw   t5, 24(sp)
+    lw   t6, 28(sp)
+    lw   a0, 32(sp)
+    lw   a1, 36(sp)
+    lw   a2, 40(sp)
+    lw   a3, 44(sp)
+    lw   a4, 48(sp)
+    lw   a5, 52(sp)
+    lw   a6, 56(sp)
+    lw   a7, 60(sp)
+    addi sp, sp, 64               /* pop the saved registers */
+
+    mret                          /* return to mepc, re-enabling interrupts */</code></pre>
+
+  <p><strong>The vector table</strong> (top half). Three assembler directives do all the work:</p>
+  <ul>
+    <li><code>.balign 0x100</code> — place the table on a 256-byte boundary (<code>0x100</code> = 256),
+    exactly what the TRM requires for the <code>mtvec</code> base.</li>
+    <li><code>.option norvc</code> — turn off "compressed" 2-byte instructions just here, so every
+    <code>j trap_entry</code> is a full 4 bytes. The hardware finds slot N at <em>base + 4 × N</em>,
+    so each slot <em>must</em> be exactly 4 bytes or that arithmetic lands mid-instruction.</li>
+    <li><code>.rept 32 … .endr</code> — repeat the enclosed line 32 times, so we don't hand-write 32
+    identical jumps.</li>
+  </ul>
+
+  <p><strong>trap_entry</strong> (bottom half) — this is the save/restore we promised. An interrupt
+  can strike between <em>any</em> two instructions of the running code, and that code's registers hold
+  live values it is about to use. <code>trap_entry</code> runs first, before any C, and its job is to
+  borrow those registers and hand them back untouched.</p>
+  <p>It saves the <em>caller-saved</em> registers — <code>ra</code>, <code>t0–t6</code>, and
+  <code>a0–a7</code>, 16 in all. Those are precisely the registers a C function is allowed to
+  overwrite, so before we <code>call trap_handler</code> (which is C) we stash them on the stack. We
+  make room (16 registers × 4 bytes = 64 bytes), copy them in, run the handler, copy them back, and
+  <code>mret</code>:</p>
+  <pre><code>  before the trap        addi sp,sp,-64 + 16 sw        ...run trap_handler...
+  ───────────────        ──────────────────────        restore: 16 lw + sp += 64
+   sp ─▶ ┌─────────┐      sp ─▶ ┌─────────┐ ◀ 64 bytes  ──────────────────────────
+         │  caller │            │ ra t0.. │             every register back exactly
+         │  stack  │            │ ..  a7  │             as the interrupted code
+         └─────────┘            ├─────────┤             left it; mret → resume
+                                │  caller │
+                                │  stack  │
+                                └─────────┘</code></pre>
+  <p>To the interrupted code, nothing happened — a few nanoseconds simply vanished.</p>
+
+  <div class="box note">
+    <span class="tag">This is the seed of multitasking</span>
+    Saving one flow's registers and restoring another's is <em>exactly</em> how an OS switches between
+    threads. Here we save and restore the <em>same</em> flow; in Chapter 11 we'll restore a
+    <em>different</em> one — and that single move is the heart of running many things at once.
+  </div>
+
+  <p>One last step — handing the CPU the table's address — is a CSR write, so it happens from C, which
+  we turn to now.</p>
+
+  <h3>Reaching the CSRs from C</h3>
+  <p>The CSRs we met in Chapter 6 (<code>mtvec</code>, <code>mstatus</code>, <code>mcause</code>,
+  <code>mepc</code>) can only be touched with the special <code>csr</code> instructions, so we wrap
+  them in macros to use them from C:</p>
+
+  <p><strong>lib/riscv.h</strong></p>
+  <pre><code>#include &lt;stdint.h&gt;
+
+#define READ_CSR(reg) ({ uint32_t v_; __asm__ volatile ("csrr %0, " #reg : "=r"(v_)); v_; })
+#define WRITE_CSR(reg, val)  __asm__ volatile ("csrw " #reg ", %0" :: "r"((uint32_t)(val)))
+#define SET_CSR(reg, bits)   __asm__ volatile ("csrs " #reg ", %0" :: "r"((uint32_t)(bits)))</code></pre>
+
+  <h3>Installing the vector and dispatching</h3>
+  <p>Now the C side. As with our drivers, it comes in two files: the <em>interface</em> — a header
+  declaring what the rest of the kernel may call — and the <em>implementation</em>. The header is
+  tiny, just two function declarations:</p>
+
+  <p><strong>kernel/trap.h</strong></p>
+  <pre><code>void trap_init(void);          /* install the trap vector (mtvec)        */
+void interrupts_enable(void);  /* set mstatus.MIE so interrupts can fire */</code></pre>
+
+  <p>And the implementation — point <code>mtvec</code> at our table, turn interrupts on, and decide
+  what each trap was:</p>
+
+  <p><strong>kernel/trap.c</strong></p>
+  <pre><code>#include "esp32c3.h"
+#include "riscv.h"
+#include "uart.h"
+#include "trap.h"
+#include "timer.h"
+
+extern void _vector_table(void);   /* the 256-aligned table in trap.S */
+
+void trap_init(void)
+{
+    /* The ESP32-C3 forces vectored mode, so point mtvec at the table (low bit = 1). */
+    WRITE_CSR(mtvec, (uint32_t)_vector_table | 1u);
+}
+
+void interrupts_enable(void)
+{
+    SET_CSR(mstatus, 1u &lt;&lt; 3);     /* mstatus.MIE: allow machine-mode interrupts */
+}
+
+static void panic(uint32_t mcause, uint32_t mepc)
+{
+    uart_puts("\n*** PANIC: unexpected exception ***\n");
+    kprintf("  mcause = 0x%x   (what went wrong)\n", mcause);
+    kprintf("  mepc   = 0x%x   (the instruction that caused it)\n", mepc);
+    for (;;) { __asm__ volatile("wfi"); }
+}
+
+void trap_handler(void)
+{
+    uint32_t mcause = READ_CSR(mcause);
+
+    if (mcause &amp; 0x80000000u) {     /* top bit set => interrupt */
+        timer_on_interrupt();       /* our only source: tick, and clear it */
+    } else {                        /* top bit clear => exception */
+        panic(mcause, READ_CSR(mepc));
+    }
+}</code></pre>
+  <p>The whole dispatch is one bit: <code>mcause</code>'s top bit. Set means an interrupt (resume
+  after handling); clear means an exception (a bug — print and halt). We have exactly one interrupt
+  source so far, so the interrupt branch just calls <code>timer_on_interrupt()</code> — the timer we
+  build in the next two sections. As we add more sources, this turns into a small table of
+  handlers.</p>
+
+  <h3>Where does the interrupt actually come from?</h3>
+  <p>We've built the machinery that <em>handles</em> a trap. But what <em>makes</em> the timer
+  interrupt happen in the first place? On the ESP32-C3 a peripheral can't poke the CPU directly —
+  its signal has to pass through a short chain of "gates," and we must open each one. It helps to
+  understand <em>why</em> that chain exists.</p>
+  <p>The chip has dozens of things that might want to interrupt the CPU — every timer, the UART,
+  GPIO, the radio, and more — far more than the CPU's <strong>31 interrupt "lines."</strong> (A line
+  is just a numbered wire into the core.) Because there are more sources than lines, the chip puts a
+  <strong>switchboard</strong> in between, called the <em>interrupt matrix</em>: it lets you connect
+  any source to any line you choose. And once a signal reaches a line, the core's own
+  <em>interrupt controller</em> still decides whether that line is allowed to interrupt right now.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    Picture an old telephone switchboard. There are many callers (the peripherals) but only a few
+    lines into the office. An operator patches a caller to a line (the matrix); a receptionist
+    decides which calls are important enough to put through (priority); and there's a master "hold
+    all calls" switch on the desk (the global enable). A call has to clear all of them to reach you.
+  </div>
+
+  <p>So to make the timer reach the CPU, we open four gates, in order:</p>
+  <ol>
+    <li><strong>The source.</strong> Tell the SYSTIMER to count and raise an alarm periodically, and
+    switch on its interrupt output. Nothing downstream matters until the source actually produces a
+    signal.</li>
+    <li><strong>The matrix (routing).</strong> Connect the SYSTIMER's signal to one specific CPU
+    line — we pick line 5. This is a single register write meaning "this source → line 5." (That
+    choice is also why the timer arrives at <em>vector slot 5</em> from earlier: the CPU interrupt
+    line number <em>is</em> the trap cause, so line 5 → cause 5 → slot 5 in the table.)</li>
+    <li><strong>The CPU interrupt controller.</strong> For line 5: <em>enable</em> it and give it a
+    <em>priority</em>. The controller keeps a <em>threshold</em> and ignores any line whose priority
+    isn't above it — a simple way to mask less-important interrupts. We give line 5 priority 1 and
+    set the threshold to 0, so it gets through.</li>
+    <li><strong>The master switch.</strong> Finally, the global <code>mstatus.MIE</code> bit from
+    Chapter 6. With it off, none of the above matters; with it on, the interrupt finally reaches the
+    core.</li>
+  </ol>
+  <p>Miss any one gate and the timer simply never fires — which is exactly why getting interrupts
+  working the first time feels fiddly.</p>
+
+  <h3>The timer driver</h3>
+  <p>The driver is essentially one function, <code>timer_init(hz)</code>, in
+  <code>drivers/timer.c</code> — plus a small header and the registers it touches. Let's lay out the
+  files first, then walk through what the function does, step by step.</p>
+
+  <p>The timer module's <em>interface</em> — the header the kernel includes (it never touches the
+  timer's registers directly):</p>
+  <p><strong>drivers/timer.h</strong></p>
+  <pre><code>void     timer_init(unsigned int hz);  /* set up the periodic timer interrupt */
+uint32_t timer_ticks(void);            /* how many ticks have elapsed          */
+void     timer_on_interrupt(void);     /* called by the trap handler each tick */</code></pre>
+
+  <p>The register names it uses come from <code>lib/esp32c3.h</code> (all from the TRM):</p>
+  <p><strong>lib/esp32c3.h</strong> (the new groups)</p>
+  <pre><code>/* SYSTIMER — 16 MHz counter + periodic comparator 0 */
+#define SYSTIMER_CONF_REG          (0x60023000u + 0x00u)
+#define SYSTIMER_TARGET0_CONF_REG  (0x60023000u + 0x34u)
+#define SYSTIMER_COMP0_LOAD_REG    (0x60023000u + 0x50u)
+#define SYSTIMER_INT_ENA_REG       (0x60023000u + 0x64u)
+#define SYSTIMER_INT_CLR_REG       (0x60023000u + 0x6Cu)
+#define SYSTIMER_TICKS_PER_SEC     16000000u
+#define SYSTIMER_UNIT0_WORK_EN        (1u &lt;&lt; 30)   /* CONF: run counter unit 0     */
+#define SYSTIMER_TARGET0_WORK_EN      (1u &lt;&lt; 24)   /* CONF: enable comparator 0    */
+#define SYSTIMER_TARGET0_PERIOD_MODE  (1u &lt;&lt; 30)   /* TARGET0_CONF: periodic       */
+#define SYSTIMER_TARGET0_PERIOD_MASK  0x03FFFFFFu  /* TARGET0_CONF: 26-bit period  */
+#define SYSTIMER_COMP0_LOAD           (1u &lt;&lt; 0)    /* latch the new period         */
+#define SYSTIMER_TARGET0_INT          (1u &lt;&lt; 0)    /* int enable/clear bit         */
+
+/* Interrupt matrix + CPU interrupt controller */
+#define INTC_SYSTIMER_T0_MAP_REG   (0x600C2000u + 0x094u)   /* route systimer-t0 -> a line */
+#define INTC_CPU_INT_ENABLE_REG    (0x600C2000u + 0x104u)
+#define INTC_CPU_INT_PRI_REG(n)    (0x600C2000u + 0x114u + (n) * 4u)
+#define INTC_CPU_INT_THRESH_REG    (0x600C2000u + 0x194u)
+
+/* SYSTEM — clock gate (bootloader-less, so we enable it ourselves) */
+#define SYSTEM_PERIP_CLK_EN0_REG   0x600C0010u
+#define SYSTEM_SYSTIMER_CLK_EN     (1u &lt;&lt; 29)</code></pre>
+
+  <p>Here is the complete driver. Copy it as <code>drivers/timer.c</code> — then we'll walk through
+  each function:</p>
+  <p><strong>drivers/timer.c</strong></p>
+  <pre><code>#include "esp32c3.h"
+#include "timer.h"
+
+#define CPU_INT_LINE 5u    /* which of the 31 CPU interrupt lines we use */
+
+static volatile uint32_t g_ticks;   /* bumped by the interrupt, read by the kernel */
+
+uint32_t timer_ticks(void) { return g_ticks; }
+
+void timer_init(unsigned int hz)
+{
+    uint32_t period = SYSTIMER_TICKS_PER_SEC / hz;
+
+    /* 1. Give the SYSTIMER a clock. */
+    mmio_write(SYSTEM_PERIP_CLK_EN0_REG,
+               mmio_read(SYSTEM_PERIP_CLK_EN0_REG) | SYSTEM_SYSTIMER_CLK_EN);
+
+    /* 2. Start the counter; comparator 0 = a periodic alarm every `period` ticks. */
+    mmio_write(SYSTIMER_CONF_REG, mmio_read(SYSTIMER_CONF_REG) | SYSTIMER_UNIT0_WORK_EN);
+    mmio_write(SYSTIMER_TARGET0_CONF_REG,
+               SYSTIMER_TARGET0_PERIOD_MODE | (period &amp; SYSTIMER_TARGET0_PERIOD_MASK));
+
+    /* 3. Latch the new period so it takes effect. */
+    mmio_write(SYSTIMER_COMP0_LOAD_REG, SYSTIMER_COMP0_LOAD);
+
+    /* 4. Enable comparator 0 and its interrupt (gate 1). */
+    mmio_write(SYSTIMER_CONF_REG, mmio_read(SYSTIMER_CONF_REG) | SYSTIMER_TARGET0_WORK_EN);
+    mmio_write(SYSTIMER_INT_ENA_REG, SYSTIMER_TARGET0_INT);
+
+    /* 5. Route source -> line 5, set priority/threshold, enable the line (gates 2-3). */
+    mmio_write(INTC_SYSTIMER_T0_MAP_REG, CPU_INT_LINE);
+    mmio_write(INTC_CPU_INT_PRI_REG(CPU_INT_LINE), 1u);
+    mmio_write(INTC_CPU_INT_THRESH_REG, 0u);
+    mmio_write(INTC_CPU_INT_ENABLE_REG,
+               mmio_read(INTC_CPU_INT_ENABLE_REG) | (1u &lt;&lt; CPU_INT_LINE));
+}
+
+/* Runs once per timer interrupt — called from the trap handler. */
+void timer_on_interrupt(void)
+{
+    g_ticks++;                                              /* count this tick */
+    mmio_write(SYSTIMER_INT_CLR_REG, SYSTIMER_TARGET0_INT); /* clear the alarm flag */
+}</code></pre>
+
+  <p>Three functions. <code>timer_ticks</code> just hands back the running count, so the kernel can
+  ask "how many ticks so far?" The real work is in <code>timer_init</code> (set everything up once)
+  and <code>timer_on_interrupt</code> (run on every tick). Let's take <code>timer_init</code> slowly
+  — it's where the gates from earlier actually get opened.</p>
+
+  <p>When the chip boots, the timer is effectively switched off. Nothing it does can reach the CPU
+  yet:</p>
+  <pre><code> SYSTIMER at boot
+ ────────────────
+   clock      OFF        &lt;- not even ticking
+   counter    STOPPED
+   alarm      DISABLED
+   interrupt  DISABLED</code></pre>
+  <p><code>timer_init</code> turns these on, in order. Each item below matches a numbered comment
+  (<code>/* 1. */</code> … <code>/* 5. */</code>) in the code above.</p>
+
+  <p><strong>1. Give the SYSTIMER a clock.</strong> Every digital circuit runs on a
+  <em>clock</em>: a signal that ticks millions of times a second and nudges the circuit forward one
+  step per tick. A counter only counts on those ticks — with no clock, it is frozen.</p>
+  <pre><code> clock running:  _|‾|_|‾|_|‾|_    counter: 0 1 2 3 4 ...
+ clock stopped:  _____________    counter: 4 4 4 4 4 ...  (stuck)</code></pre>
+  <p>To save power, the chip starts most peripherals <em>clock-gated</em> — powered, but with their
+  clock switched off — so hardware you aren't using (UART, SPI, Wi-Fi…) burns no energy. A normal
+  bootloader would un-gate the clocks it needs; we have none, so our kernel does it. Skip this and
+  every later write below lands on a frozen peripheral and quietly does nothing.</p>
+
+  <p><strong>2. Start the counter and set the period.</strong> Now the counter runs. The
+  SYSTIMER's clock is 16 MHz — 16,000,000 ticks per second, one tick every 62.5 ns. We want an
+  interrupt <code>hz</code> times per second, so the alarm must fire every:</p>
+  <pre><code> 16,000,000 ticks/sec  ÷  hz interrupts/sec  =  16,000,000 / hz  ticks per interrupt
+
+   hz = 100  ->    160,000 ticks   (an interrupt every 10 ms)
+   hz = 2    ->  8,000,000 ticks   (every 0.5 s — Ember's slow, visible blink)</code></pre>
+  <p>That number goes into <em>comparator 0</em>. A comparator is just hardware that watches the
+  counter and fires the instant it matches:</p>
+  <pre><code> counter: 0, 1, 2, ... , 159999, 160000  ── equals comparator? ──▶ raise alarm</code></pre>
+  <p>We also choose <em>periodic</em> mode. Without it the alarm fires once and is silent forever;
+  with it the comparator re-arms after every match — a steady heartbeat, which is exactly what an OS
+  tick is:</p>
+  <pre><code> one-shot:  ...──▶ alarm ──▶ (silence forever)
+ periodic:  ...──▶ alarm ──▶ reload ──▶ ...──▶ alarm ──▶ reload ──▶ ...</code></pre>
+
+  <p><strong>3. Latch the period.</strong> Writing the comparator register doesn't take effect
+  on its own. The SYSTIMER holds the value you wrote in a staging register and keeps using the old
+  one until you set a separate "load" bit:</p>
+  <pre><code> write comparator ──▶ new value staged, hardware still uses the OLD one
+ write LOAD bit   ──▶ hardware adopts the new value, alarm armed</code></pre>
+  <p>The TRM documents this for the SYSTIMER. Forget the load bit and the register reads back the
+  right number while the alarm never actually arms — a confusing failure if you don't know to expect
+  it.</p>
+
+  <p><strong>4. Enable the alarm's interrupt at the source (gate 1).</strong> A matching
+  comparator can still be told "don't bother anyone." This switch lets the SYSTIMER actually
+  <em>raise</em> an interrupt when it fires. With it off, the counter matches and nothing happens.</p>
+
+  <p><strong>5. Route and enable (gates 2 and 3).</strong> The interrupt now leaves the
+  SYSTIMER, but nothing is wired to the CPU by default — <em>you</em> choose where it goes. We tell
+  the <em>interrupt matrix</em> to connect this source to CPU interrupt line 5; then in the CPU's
+  interrupt controller we enable line 5 and give it a priority above the threshold, so it's allowed
+  through:</p>
+  <pre><code> SYSTIMER ──▶ matrix: route to line 5 ──▶ controller: line 5 enabled,
+                                           priority(1) &gt; threshold(0)  ✓</code></pre>
+
+  <p>That's everything <em>except</em> the master switch. <strong>Gate 4 — the CPU's global interrupt
+  enable, <code>mstatus.MIE</code> — is deliberately left for last</strong>, and we flip it elsewhere
+  (in <code>kernel_main</code>) only after the handler and all of the above are in place. The reason
+  is concrete: if interrupts were already on while the timer was half-configured, an alarm could fire
+  before the handler exists and the CPU would jump into unfinished code — a crash. So: set everything
+  up first, open the master switch last.</p>
+  <pre><code> timer clocked + armed + routed + handler installed  ──▶  THEN  mstatus.MIE = 1</code></pre>
+
+  <div class="box note">
+    <span class="tag">The big idea</span>
+    There is no single "turn on interrupts" switch. A timer interrupt only reaches your handler when
+    <em>every</em> gate is open: the timer is clocked and running, its alarm is armed and its source
+    enabled, the matrix routes it to a CPU line, that line is enabled with priority above the
+    threshold, and finally <code>mstatus.MIE</code> is set. Miss any one and nothing happens — a
+    "silent" timer is almost always one forgotten gate.
+  </div>
+
+  <p><strong>timer_on_interrupt</strong> runs <em>when</em> the alarm fires — the trap handler calls
+  it. It bumps the counter — and that second line is not optional. The SYSTIMER interrupt is
+  <strong>level-triggered</strong>: its signal stays raised for as long as the alarm flag is set. If
+  we returned without clearing the flag, the moment we left the handler the line would still be high
+  and the CPU would trap again instantly — an endless loop. Clearing the flag lowers the line until
+  the next alarm. (<code>g_ticks</code> is declared <code>volatile</code> because it's written here,
+  inside an interrupt, but read by the main loop — <code>volatile</code> tells the compiler its value
+  can change "behind its back," so don't cache it.)</p>
+
+  <h3>The whole path, end to end</h3>
+  <pre><code>  16 MHz counter hits the alarm
+        │
+        ▼
+  SYSTIMER raises its interrupt  ─▶  matrix routes it to CPU line 5  ─▶  controller: line 5
+        enabled &amp; priority &gt; threshold?  ─▶  mstatus.MIE on?  ─▶  CPU takes the trap
+        │
+        ▼
+  mtvec table[5] = "j trap_entry"  ─▶  trap_entry saves regs  ─▶  trap_handler()
+        ─▶  mcause top bit set  ─▶  timer_on_interrupt()  (g_ticks++, clear)  ─▶  mret ─▶ resume</code></pre>
+
+  <h3>Putting it to work: sleep instead of spin</h3>
+  <p>With interrupts running, the kernel no longer busy-waits. It <code>wfi</code>s ("wait for
+  interrupt") — the CPU truly sleeps until the timer wakes it:</p>
+
+  <p><strong>kernel/main.c</strong> (the new <code>kernel_main</code>)</p>
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include "timer.h"   /* new this chapter */
+#include "trap.h"    /* new this chapter */
+
+/* watchdogs_disable(), gpio_config_output/set/clear() and LED_GPIO are
+   unchanged from the earlier chapters. */
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+    gpio_config_output(LED_GPIO);
+
+    uart_puts("\n\n=== Ember OS — M2: interrupts + timer ===\n");
+
+    trap_init();           /* install the trap vector            */
+    timer_init(2);         /* periodic interrupt: 2 per second    */
+    interrupts_enable();   /* now the timer interrupt can fire    */
+
+    uint32_t last = 0;
+    for (;;) {
+        __asm__ volatile("wfi");          /* sleep until an interrupt wakes us */
+        uint32_t now = timer_ticks();
+        while (last &lt; now) {
+            last++;
+            kprintf("tick %u\n", last);
+            if (last &amp; 1u) gpio_set(LED_GPIO); else gpio_clear(LED_GPIO);
+        }
+    }
+}</code></pre>
+  <p>The order matters: install the vector <em>before</em> enabling the timer, and enable the timer
+  <em>before</em> the global <code>interrupts_enable()</code> — you never want an interrupt to fire
+  before its handler is in place. On the board this prints <code>tick 1</code>, <code>tick 2</code>,
+  … once every half-second, with the CPU asleep in between — no wasted cycles.</p>
+
+  <p>Three new files joined the build this chapter: <code>arch/riscv32/trap.S</code>,
+  <code>kernel/trap.c</code>, and <code>drivers/timer.c</code>. Add their object files to the
+  <code>OBJS</code> line of the Makefile from Chapter 9, so <code>make</code> compiles and links
+  them:</p>
+  <pre><code>OBJS = arch/riscv32/boot.o arch/riscv32/trap.o kernel/main.o kernel/trap.o \
+       drivers/uart.o drivers/timer.o</code></pre>
+
+  <h3>What you should see</h3>
+  <p>Build and flash exactly as in Chapter 9, then open the serial monitor at 115200 baud. A moment
+  after reset, the banner prints, followed by one <code>tick</code> line every half-second, counting
+  up forever:</p>
+  <pre><code>=== Ember OS — M2: interrupts + timer ===
+tick 1
+tick 2
+tick 3
+tick 4
+...</code></pre>
+  <p>At the same time the LED on GPIO4 toggles with every tick — on, off, on, off — one full on/off
+  cycle per second. That steady stream of ticks <em>with</em> a blinking LED is the proof that every
+  piece of this chapter is working together: the vector table, <code>trap_entry</code>'s
+  save/restore, the trap handler, the timer, and all four gates.</p>
+  <p>If it's not quite right, the symptom points at the cause:</p>
+  <table>
+    <tr><th>What you see</th><th>Likely cause</th></tr>
+    <tr><td>Banner prints, but <strong>no ticks</strong></td><td>An interrupt gate is still closed, or <code>mtvec</code> isn't installed — re-check the four gates and <code>trap_init()</code>.</td></tr>
+    <tr><td>Banner prints, then the board <strong>hangs</strong> (no ticks)</td><td>The alarm flag isn't being cleared, so the level-triggered interrupt re-fires forever and the main loop never runs — check the <code>SYSTIMER_INT_CLR_REG</code> write in <code>timer_on_interrupt</code>.</td></tr>
+    <tr><td><strong>A panic dump</strong> instead of ticks</td><td>An exception is firing — read the <code>mcause</code> value (see the next section).</td></tr>
+    <tr><td><strong>Nothing at all</strong></td><td>A serial, baud-rate, or build problem from the earlier chapters, not this one.</td></tr>
+  </table>
+
+  <h3>Exceptions: the panic path</h3>
+  <p>Exceptions use the very same machinery. Run an illegal instruction and the CPU traps to the
+  same vector table (exceptions go to entry 0), into <code>trap_handler</code>, where
+  <code>mcause</code>'s top bit is <em>clear</em> — so we <code>panic()</code> and dump what we know:</p>
+  <pre><code>*** PANIC: unexpected exception ***
+  mcause = 0x2   (what went wrong)      &lt;- 2 = illegal instruction
+  mepc   = 0x40380288   (the instruction that caused it)</code></pre>
+  <p>That a buggy instruction lands us in a controlled dump (instead of a silent freeze) is the
+  beginning of <strong>reliability</strong>: when something goes wrong, the OS can say so.</p>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux works the same way at the bottom: a per-CPU vector/IDT points at low-level assembly stubs
+    that save registers and call C handlers (<code>do_IRQ</code> and friends). To keep handlers
+    short, it splits work into a <em>top half</em> (the fast bit in the interrupt) and a
+    <em>bottom half</em> (deferred work) — the same instinct behind our "do the minimum in the
+    handler" rule. And an exception with no sane recovery becomes a kernel <em>oops</em> or panic,
+    dumping registers and the faulting address — exactly like ours, just with far more detail.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 10 — Takeaways</h3>
+  <ul>
+    <li>An <strong>interrupt</strong> is hardware interrupting the CPU (asynchronous); an
+    <strong>exception</strong> is the current instruction going wrong (synchronous). The CPU calls
+    both a <strong>trap</strong>.</li>
+    <li>On a trap the CPU records <code>mcause</code>/<code>mepc</code>, disables interrupts, and
+    jumps to <code>mtvec</code>; <code>mret</code> returns and re-enables them.</li>
+    <li>The handler must <strong>save and restore registers</strong> — the seed of the context
+    switch (Chapter 11).</li>
+    <li>The ESP32-C3 forces <strong>vectored mode + 256-byte alignment</strong>, so <code>mtvec</code>
+    points at a <strong>table of jumps</strong>.</li>
+    <li>A peripheral interrupt passes <strong>four gates</strong>: the source, the interrupt matrix
+    (routing to a CPU line), the CPU interrupt controller (enable + priority above threshold), and
+    the global <code>mstatus.MIE</code> master switch.</li>
+    <li>Level-triggered interrupts must be <strong>cleared at the source</strong> in the handler.</li>
+    <li><code>wfi</code> lets the CPU <strong>sleep</strong> until an interrupt — no more busy-waiting.</li>
+    <li>Exceptions route through the same handler to a <strong>panic</strong> dump — the start of
+    reliability.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 11: <strong>Threads &amp; the Context Switch</strong>, where we
+  take the save-and-restore idea from this chapter and use it to run more than one thread —
+  switching the CPU between them. This is the heart of an operating system.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 10 of 15 · a living book, written as we build.</p>
 </section>
 
 </div>
