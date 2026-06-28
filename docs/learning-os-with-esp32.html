@@ -88,6 +88,7 @@
     <li><a class="done" href="#ch8">The Serial Console (UART &amp; printf)</a></li>
     <li><a class="done" href="#ch9">Building &amp; Running (Toolchain, Makefile, Flash)</a></li>
     <li><a class="done" href="#ch10">Interrupts &amp; Exceptions</a></li>
+    <li><a class="done" href="#ch11">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
     <li><a class="soon">Synchronization</a></li>
@@ -2081,7 +2082,7 @@ static void gpio_clear(uint32_t pin) { mmio_write(GPIO_OUT_W1TC_REG, 1u &lt;&lt;
 
   <div class="box esp">
     <span class="tag">When you'll see it blink</span>
-    This is our first complete program — milestone <strong>M0: boot &amp; blink</strong>. We can't
+    This is our first complete program. We can't
     run it just yet: installing the toolchain, building the image, and flashing the board are
     Chapter 9's job. Once we get there, this code drives the LED on GPIO4 steadily — on, off, on,
     off — slowly enough to watch. (We give Ember a voice over serial first in Chapter 8, then build
@@ -2184,10 +2185,10 @@ static int gpio_get(uint32_t pin)
 
   <div class="box esp">
     <span class="tag">Where this fits</span>
-    This is milestone <strong>M1: serial console</strong>, built on top of M0's blink. We add three
+    This chapter gives Ember a voice over serial, building on the blink from Chapter 7. We add three
     things: the UART register names in <code>lib/esp32c3.h</code>, a new driver
     <code>drivers/uart.c</code> (with its header <code>drivers/uart.h</code>), and a
-    <code>kernel_main</code> that prints. As with M0, we build and flash it in Chapter 9 — that's
+    <code>kernel_main</code> that prints. As with the blink, we build and flash it in Chapter 9 — that's
     where you'll watch the words appear over the serial port.
   </div>
 
@@ -2344,7 +2345,7 @@ void kprintf(const char *fmt, ...)
     watchdogs_disable();
     gpio_config_output(LED_GPIO);
 
-    uart_puts("\n\n=== Ember OS — M1: serial console ===\n");
+    uart_puts("\n\n=== Ember OS — serial console ===\n");
     kprintf("Hello! We booted ourselves and can now talk over UART.\n");
 
     unsigned int n = 0;
@@ -2409,7 +2410,7 @@ void kprintf(const char *fmt, ...)
   <p>We build, flash, and watch this in the very next chapter (Building &amp; Running) — it's where
   the toolchain and Makefile come in, and <code>drivers/uart.c</code> joins the build there as a new
   object file. Once you do, the serial monitor (at 115200 baud) shows:</p>
-  <pre><code>=== Ember OS — M1: serial console ===
+  <pre><code>=== Ember OS — serial console ===
 Hello! We booted ourselves and can now talk over UART.
 tick 0
 tick 1
@@ -2603,7 +2604,7 @@ clean:
   restart it and catch the banner:</p>
   <pre><code>python3 -m serial.tools.miniterm --raw /dev/ttyUSB0 115200</code></pre>
   <p>You should see:</p>
-  <pre><code>=== Ember OS — M1: serial console ===
+  <pre><code>=== Ember OS — serial console ===
 Hello! We booted ourselves and can now talk over UART.
 tick 0
 tick 1
@@ -2812,7 +2813,7 @@ tick 2
         ...              32 slots in all, every one jumping to trap_entry
       j  trap_entry      slot 31</code></pre>
 
-  <p>Here is the complete file — copy it as <code>arch/riscv32/trap.S</code>, then we'll walk through
+  <p>Here is the complete file, <code>arch/riscv32/trap.S</code> — then we'll walk through
   both halves:</p>
   <p><strong>arch/riscv32/trap.S</strong></p>
   <pre><code>/*
@@ -3063,7 +3064,7 @@ void     timer_on_interrupt(void);     /* called by the trap handler each tick *
 #define SYSTEM_PERIP_CLK_EN0_REG   0x600C0010u
 #define SYSTEM_SYSTIMER_CLK_EN     (1u &lt;&lt; 29)</code></pre>
 
-  <p>Here is the complete driver. Copy it as <code>drivers/timer.c</code> — then we'll walk through
+  <p>Here is the complete driver, <code>drivers/timer.c</code> — then we'll walk through
   each function:</p>
   <p><strong>drivers/timer.c</strong></p>
   <pre><code>#include "esp32c3.h"
@@ -3228,7 +3229,7 @@ void kernel_main(void)
     watchdogs_disable();
     gpio_config_output(LED_GPIO);
 
-    uart_puts("\n\n=== Ember OS — M2: interrupts + timer ===\n");
+    uart_puts("\n\n=== Ember OS — interrupts + timer ===\n");
 
     trap_init();           /* install the trap vector            */
     timer_init(2);         /* periodic interrupt: 2 per second    */
@@ -3261,7 +3262,7 @@ void kernel_main(void)
   <p>Build and flash exactly as in Chapter 9, then open the serial monitor at 115200 baud. A moment
   after reset, the banner prints, followed by one <code>tick</code> line every half-second, counting
   up forever:</p>
-  <pre><code>=== Ember OS — M2: interrupts + timer ===
+  <pre><code>=== Ember OS — interrupts + timer ===
 tick 1
 tick 2
 tick 3
@@ -3327,6 +3328,505 @@ tick 4
   switching the CPU between them. This is the heart of an operating system.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 10 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch11">
+  <div class="kicker">Chapter 11</div>
+  <h2>Threads &amp; the Context Switch</h2>
+
+  <p>Everything Ember has done so far is a <em>single</em> line of execution: the ROM jumped to
+  <code>_start</code>, which called <code>kernel_main</code>, which called functions one after
+  another. But a real operating system runs many activities seemingly at once — and our chip has a
+  <strong>single CPU core</strong> (Chapter 2) that can only ever do one thing at a time. The way out
+  is a sleight of hand: switch the one CPU between several flows fast enough that they appear to run
+  together. Each such flow is a <strong>thread</strong>, and the move that hands the CPU from one
+  thread to another — the <strong>context switch</strong> — is the heart of this chapter and, really,
+  of the whole project.</p>
+
+  <p>We've already met the essential idea. In Chapter 10, <code>trap_entry</code> <em>saved</em> every
+  register before the handler ran and <em>restored</em> them after, so the interrupted code never knew
+  it had been paused. Switching threads is that same move — save where we are, restore where someone
+  else was — only pointed at a <em>different</em> flow instead of the same one. We called it "the seed
+  of multitasking" back then. This is where it grows up.</p>
+
+  <div class="box esp">
+    <span class="tag">Where this fits</span>
+    This chapter builds <strong>cooperative</strong> threads.“Cooperative” means a thread keeps the
+    CPU until it <em>voluntarily</em> gives it up by calling <code>yield()</code> — nothing forces a
+    switch. That's the simplest kind of multitasking and the clearest place to learn the context
+    switch. In Chapter 12 we make it <em>preemptive</em>: the timer interrupt from Chapter 10 will
+    force switches, so a thread can't hog the CPU.
+  </div>
+
+  <h3>What is a thread?</h3>
+  <p>A <strong>thread</strong> is one independent flow of execution: a sequence of instructions, with
+  its own <strong>stack</strong> and its own <strong>register values</strong>. The CPU has exactly one
+  set of registers and one stack pointer (<code>sp</code>), so at any instant it runs exactly one
+  thread. To run a different one, we swap the CPU's register values — including <code>sp</code> — out
+  to a saved area, and swap the other thread's values in. That saved snapshot of a thread's registers
+  is its <strong>context</strong>.</p>
+
+  <pre><code>  one CPU, switched fast between two threads:
+
+  CPU runs: │  thread A  │  thread B  │  thread A  │  thread B  │ ...
+            └── yield ───┴── yield ───┴── yield ───┘
+                  each switch: save A's context, restore B's</code></pre>
+
+  <h3>What we'll build</h3>
+  <p>Four small pieces. Here's the map before we write any of it:</p>
+  <pre><code>  a thread calls  yield()
+        │
+        ▼
+  kernel/thread.c        the scheduler: pick the next thread, then call ↓
+        │
+        ▼
+  arch/riscv32/switch.S  context_switch(old, new): save old thread's
+        │                registers, restore new thread's  ── ret ──▶  new thread runs
+        ▼
+  each thread = a TCB:   its saved context  +  its own stack</code></pre>
+  <p>We'll go concept-first: what a context is and which registers it needs, then the assembly that
+  swaps it, then the C scheduler that drives it, then a two-thread demo.</p>
+
+  <h3>Each thread needs its own stack</h3>
+  <p>Recall the <strong>stack</strong> from Chapter 6: the scratch area a function uses for its return
+  address and local variables, pointed at by <code>sp</code> and growing <em>downward</em>. If two
+  threads shared one stack, A's calls would scribble over B's — chaos. So <strong>each thread gets its
+  own stack</strong>, and switching threads means (among other things) pointing <code>sp</code> at the
+  other thread's stack.</p>
+  <pre><code>  thread A's stack             thread B's stack
+  ┌─────────────────┐          ┌─────────────────┐
+  │  (grows down ↓)  │          │  (grows down ↓)  │
+  │   A's frames     │          │   B's frames     │
+  └─────────────────┘          └─────────────────┘
+   sp points in here            ...or in here,
+   while A runs                 while B runs</code></pre>
+
+  <h3>The context: which registers we save</h3>
+  <p>A pleasingly small question: <em>which</em> registers must a switch save? Not all of them. The
+  RISC-V calling convention (Chapter 6's register table) splits the general registers into two
+  groups:</p>
+  <table>
+    <tr><th>Group</th><th>Examples</th><th>Who keeps them safe across a function call</th></tr>
+    <tr><td><strong>Caller-saved</strong></td><td><code>ra</code>, <code>a0–a7</code>, <code>t0–t6</code></td><td>the <em>caller</em> — treated as scratch, clobbered freely</td></tr>
+    <tr><td><strong>Callee-saved</strong></td><td><code>sp</code>, <code>s0–s11</code></td><td>the <em>callee</em> — a function must leave them as it found them</td></tr>
+  </table>
+  <p>A cooperative switch always happens <em>inside a normal function call</em> — <code>yield()</code>.
+  By the convention, the compiler has <strong>already</strong> spilled any caller-saved registers it
+  cared about to the stack before that call. So when we switch away, the caller-saved registers don't
+  need saving — the compiler's own code will reload them when this thread later resumes. We only need
+  to preserve the <strong>callee-saved</strong> set across the gap while another thread runs:
+  <code>ra</code>, <code>sp</code>, and <code>s0–s11</code> — 14 registers in all.</p>
+
+  <div class="box note">
+    <span class="tag">A neat contrast with Chapter 10</span>
+    Chapter 10's <code>trap_entry</code> saved the <em>caller-saved</em> registers; here we save the
+    <em>callee-saved</em> ones — the opposite set. Why? A trap is <strong>asynchronous</strong>: it
+    strikes between any two instructions, so the compiler had no chance to spill anything, and the
+    handler must preserve whatever the interrupted code was using (the caller-saved scratch). A
+    cooperative switch is <strong>synchronous</strong>: we <em>chose</em> to call <code>yield()</code>,
+    so the convention already handled the caller-saved set, leaving only the callee-saved one for us.
+    Between them, the two cover the whole register file.
+  </div>
+
+  <p>In code that becomes a 14-field <code>struct context</code> — we'll see it at the top of
+  <code>thread.c</code> shortly. First, the swap that uses it.</p>
+
+  <h3>context_switch: the swap, in assembly</h3>
+  <p>The switch itself must be assembly — it manipulates <code>sp</code> and <code>ra</code> directly,
+  which C can't. It takes two pointers: <code>old</code> (where to <em>save</em> the current thread's
+  context) and <code>new</code> (whose context to <em>load</em>). It stores 14 registers into
+  <code>old</code>, loads 14 from <code>new</code>, and returns.</p>
+
+  <p>Here is the complete file, <code>arch/riscv32/switch.S</code>:</p>
+  <p><strong>arch/riscv32/switch.S</strong></p>
+  <pre><code>/*
+ * arch/riscv32/switch.S — cooperative context switch.
+ *
+ *   void context_switch(struct context *old, struct context *new);
+ *       a0 = old : save the CURRENT callee-saved registers here
+ *       a1 = new : restore the NEXT thread's registers from here
+ *
+ * Only ra, sp, and s0-s11 are saved: the cooperative switch happens inside a
+ * normal C call, so the compiler already preserved the caller-saved registers.
+ * The byte offsets below MUST match `struct context` in kernel/thread.c.
+ */
+    .section .text
+    .balign 4
+    .global context_switch
+    .type   context_switch, @function
+context_switch:
+    /* save the current context into *old (a0) */
+    sw   ra,   0(a0)
+    sw   sp,   4(a0)
+    sw   s0,   8(a0)
+    sw   s1,  12(a0)
+    sw   s2,  16(a0)
+    sw   s3,  20(a0)
+    sw   s4,  24(a0)
+    sw   s5,  28(a0)
+    sw   s6,  32(a0)
+    sw   s7,  36(a0)
+    sw   s8,  40(a0)
+    sw   s9,  44(a0)
+    sw   s10, 48(a0)
+    sw   s11, 52(a0)
+
+    /* restore the next context from *new (a1) */
+    lw   ra,   0(a1)
+    lw   sp,   4(a1)
+    lw   s0,   8(a1)
+    lw   s1,  12(a1)
+    lw   s2,  16(a1)
+    lw   s3,  20(a1)
+    lw   s4,  24(a1)
+    lw   s5,  28(a1)
+    lw   s6,  32(a1)
+    lw   s7,  36(a1)
+    lw   s8,  40(a1)
+    lw   s9,  44(a1)
+    lw   s10, 48(a1)
+    lw   s11, 52(a1)
+
+    ret                       /* jump to the restored ra (the next thread) */
+    .size context_switch, . - context_switch</code></pre>
+
+  <p><strong>Wait — where do <code>old</code> and <code>new</code> come from?</strong> The assembly
+  never declares any parameters, yet it freely uses <code>a0</code> and <code>a1</code>. That's the
+  <strong>calling convention</strong> from Chapter 6 at work: a function's arguments are passed in
+  fixed registers — the first argument in <code>a0</code>, the second in <code>a1</code>, and so on
+  (<code>a2</code>–<code>a7</code> for more). It isn't decided <em>inside</em> the function; it's a rule
+  the caller and the callee both agree on in advance.</p>
+
+  <p>The <em>caller</em> is what fills those registers. When our C code writes</p>
+  <pre><code>context_switch(&amp;threads[prev].ctx, &amp;threads[current].ctx);</code></pre>
+  <p>the compiler turns it into roughly</p>
+  <pre><code>a0 = &amp;threads[prev].ctx       /* first argument  → old */
+a1 = &amp;threads[current].ctx    /* second argument → new */
+call context_switch</code></pre>
+  <p>So by the time <code>context_switch:</code> begins running, <code>a0</code> already holds the
+  pointer we named <code>old</code> and <code>a1</code> holds <code>new</code>. The assembly doesn't
+  choose them or check them — it just <em>trusts</em> the convention and uses them. (This is also why
+  the C side declares <code>extern void context_switch(struct context *old, struct context *new);</code>
+  — that tells the compiler the function's shape, so it knows to hand the two pointers over in
+  <code>a0</code> and <code>a1</code>.)</p>
+
+  <p>With that settled, the body is two mirror halves: 14 <code>sw</code> (store-word) instructions
+  copy each register into <code>*old</code> at its offset (0 for <code>ra</code>, 4 for <code>sp</code>,
+  8…52 for <code>s0…s11</code>), then 14 <code>lw</code> (load-word) pull the next thread's values out
+  of <code>*new</code>.</p>
+
+  <p>The last instruction is where the magic lives. <code>ret</code> jumps to whatever is in
+  <code>ra</code> — and we just <em>loaded</em> <code>ra</code> from the new thread's context. So
+  <code>context_switch</code> does not return to its own caller; it returns into <strong>the new
+  thread</strong>, wherever that thread last left off. One function, entered by one thread and
+  returning into another.</p>
+
+  <h3>Threads and the scheduler</h3>
+  <p>Now the C side. The interface is tiny:</p>
+  <p><strong>kernel/thread.h</strong></p>
+  <pre><code>#ifndef EMBER_THREAD_H
+#define EMBER_THREAD_H
+
+/* Create a cooperative thread that will run entry() on its own stack. */
+void thread_create(void (*entry)(void));
+
+/* Start the scheduler: begin running the first created thread. Never returns. */
+void scheduler_start(void);
+
+/* Voluntarily hand the CPU to the next thread (round-robin). */
+void yield(void);
+
+#endif /* EMBER_THREAD_H */</code></pre>
+
+  <p>And the implementation — the complete file, then a walk-through:</p>
+  <p><strong>kernel/thread.c</strong></p>
+  <pre><code>#include "thread.h"
+#include &lt;stdint.h&gt;
+
+/* Callee-saved registers handed from one thread to the next.
+ * The byte offsets here MUST match arch/riscv32/switch.S. */
+struct context {
+    uint32_t ra;    /*  0 */
+    uint32_t sp;    /*  4 */
+    uint32_t s0;    /*  8 */
+    uint32_t s1;    /* 12 */
+    uint32_t s2;    /* 16 */
+    uint32_t s3;    /* 20 */
+    uint32_t s4;    /* 24 */
+    uint32_t s5;    /* 28 */
+    uint32_t s6;    /* 32 */
+    uint32_t s7;    /* 36 */
+    uint32_t s8;    /* 40 */
+    uint32_t s9;    /* 44 */
+    uint32_t s10;   /* 48 */
+    uint32_t s11;   /* 52 */
+};
+
+extern void context_switch(struct context *old, struct context *new);
+
+#define MAX_THREADS 4
+#define STACK_BYTES 2048
+
+struct thread {
+    struct context ctx;
+};
+
+static struct thread  threads[MAX_THREADS];
+static uint8_t        stacks[MAX_THREADS][STACK_BYTES] __attribute__((aligned(16)));
+static int            n_threads;
+static int            current;
+static struct context main_ctx;   /* the boot flow is parked here; never resumed */
+
+void thread_create(void (*entry)(void))
+{
+    if (n_threads &gt;= MAX_THREADS)
+        return;
+    struct thread *t = &amp;threads[n_threads];
+
+    /* Stacks grow downward, so the initial sp is the TOP of the stack. */
+    uint32_t top = (uint32_t)&amp;stacks[n_threads][STACK_BYTES];
+    top &amp;= ~15u;                    /* keep sp 16-byte aligned (RISC-V ABI) */
+
+    t-&gt;ctx.ra = (uint32_t)entry;    /* first switch "returns" into entry()  */
+    t-&gt;ctx.sp = top;
+    /* s0..s11 start at 0 (static storage). */
+
+    n_threads++;
+}
+
+/* Hand the CPU to the next thread, round-robin. */
+void yield(void)
+{
+    int prev = current;
+    current = (current + 1) % n_threads;
+    context_switch(&amp;threads[prev].ctx, &amp;threads[current].ctx);
+}
+
+/* Leave the boot flow and start running thread 0. Never returns. */
+void scheduler_start(void)
+{
+    current = 0;
+    context_switch(&amp;main_ctx, &amp;threads[0].ctx);
+}</code></pre>
+
+  <p>Walking the pieces:</p>
+  <p><strong>The thread table.</strong> <code>threads[]</code> holds each thread's saved context;
+  <code>stacks[]</code> gives each one a private 2&nbsp;KB stack (aligned to 16 bytes, as the ABI
+  wants). <code>current</code> is the index of the thread running now; <code>main_ctx</code> is a
+  parking spot for the boot flow (more on that below). The <code>struct context</code> at the top has
+  exactly the 14 fields <code>switch.S</code> stores — at the matching offsets.</p>
+
+  <p><strong><code>thread_create(entry)</code> — faking a first context.</strong> A brand-new thread
+  has never run, so there's nothing real to restore. We <em>fabricate</em> a context so the first
+  switch into it lands cleanly at the start of its function:</p>
+  <pre><code>t-&gt;ctx.ra = (uint32_t)entry;   /* ret will jump here */
+t-&gt;ctx.sp = top of its stack;  /* a clean, empty stack */</code></pre>
+  <p>Because <code>context_switch</code> ends in <code>ret</code> (jump to <code>ra</code>), seeding
+  <code>ra = entry</code> means the very first switch into this thread "returns" straight into
+  <code>entry()</code>, running on its own fresh stack. The <code>s0–s11</code> start at zero (static
+  storage). And the stack pointer is the <em>top</em> of the stack array, because the stack grows
+  down.</p>
+
+  <p><strong><code>yield()</code> — round-robin.</strong> Pick the next thread (wrapping with
+  <code>%</code>), then switch from the current one to it. With two threads it just flips 0↔1
+  forever.</p>
+
+  <p><strong><code>scheduler_start()</code> — leaving the boot flow.</strong> The boot flow
+  (<code>kernel_main</code>) isn't a thread we created, but <code>context_switch</code> needs somewhere
+  to <em>save</em> a context into. So we hand it <code>main_ctx</code> as the "old" slot — a throwaway,
+  since we never switch back to the boot flow — and thread&nbsp;0 as the "new" one. From that moment
+  the threads run and the boot flow is abandoned.</p>
+
+  <h3>The trick that makes it loop: what <code>ra</code> holds</h3>
+
+  <p><strong>Start with a plain function call.</strong> Whenever one function calls another, the CPU
+  has to remember where to come back to. It stashes that "return here" address in the <code>ra</code>
+  register (Chapter 6); when the called function finishes, <code>ret</code> jumps back to it. So
+  picture a thread written like this:</p>
+  <pre><code>void thread_a(void)
+{
+    kprintf("A1");
+    yield();          /* ra remembers: "come back to the line below" */
+    kprintf("A2");
+}</code></pre>
+  <p>In ordinary C that runs <code>A1 → yield() → A2</code>: <code>yield()</code> does its work and
+  returns to the line right after the call. Nothing magic yet.</p>
+
+  <p><strong>The twist: our <code>yield()</code> doesn't return right away.</strong>
+  <code>yield()</code> calls <code>context_switch</code> — the one function that does <em>not</em> come
+  straight back. It saves this thread's registers (including <code>ra</code>), loads
+  <em>another</em> thread's, and <code>ret</code>s into that one instead. So the instant thread A calls
+  <code>yield()</code>, A is frozen part-way through <code>yield()</code> and B starts running. The
+  address saved as A's <code>ra</code> points at "just after the <code>context_switch</code> call —
+  still inside <code>yield()</code>."</p>
+
+  <p>Step by step, for the thread above:</p>
+  <pre><code>  1. thread_a runs, prints "A1"
+  2. calls yield() ─▶ context_switch SAVES A's state
+                      (A's ra = "back inside yield, just past the switch")
+                      loads B, ret ─▶ B runs
+        ... B runs for a while, then yields back to A ...
+  3. context_switch RESTORES A's state, ret ─▶ lands back inside yield()
+  4. yield() has nothing left to do, so it returns to thread_a
+  5. thread_a continues, prints "A2"</code></pre>
+  <p>So A prints <code>A1</code>, pauses for the whole time B runs, then resumes and prints
+  <code>A2</code>. It never restarts from the top — it continues <em>exactly where it paused</em>.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    <code>ra</code> is a <strong>bookmark</strong>. You're reading a book, someone interrupts you, so
+    you mark your page and set the book down. Later you pick it up and continue from the bookmark —
+    not from page 1. Each thread's saved <code>ra</code> is its bookmark, so it always resumes right
+    where it left off.
+  </div>
+
+  <p><strong>And that is the loop.</strong> Our real threads are <code>for(;;)</code> loops, so each
+  time a thread's <code>yield()</code> finally returns, the thread goes around once more — prints its
+  letter, yields again. Two threads doing that forever is the <code>ABAB…</code> you see on screen.</p>
+
+  <p><strong>The one exception is a thread's first run.</strong> It has never called
+  <code>yield()</code> yet, so there is no real "resume here" to return to — which is why
+  <code>thread_create</code> <em>faked</em> one by setting <code>ra = entry</code>. The first switch
+  into a thread <code>ret</code>s to <code>entry</code> and starts it at the top of its function; every
+  switch after that resumes inside <code>yield()</code>.</p>
+
+  <div class="box note">
+    <span class="tag">In one line</span>
+    <code>ra</code> holds a "continue from here" address, so a thread always resumes exactly where it
+    paused — never from the beginning.
+  </div>
+
+  <h3>The demo</h3>
+  <p>Two threads, each printing its letter and yielding. <code>kernel_main</code> creates them and
+  starts the scheduler:</p>
+  <p><strong>kernel/main.c</strong> — the complete file (<code>watchdogs_disable()</code> is the
+  same one from Chapter 7):</p>
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include "thread.h"
+
+/* Turn off every watchdog the ROM bootloader armed (unchanged from Chapter 7):
+ * write the magic key to unlock, change the config, re-lock. */
+static void watchdogs_disable(void)
+{
+    /* RTC watchdog */
+    mmio_write(RTC_WDTWPROTECT_REG, RTC_WDT_WKEY);
+    mmio_write(RTC_WDTCONFIG0_REG, 0u);
+    mmio_write(RTC_WDTWPROTECT_REG, 0u);
+
+    /* RTC "super" watchdog: auto-feed so it can never time out. */
+    mmio_write(RTC_SWD_WPROTECT_REG, RTC_SWD_WKEY);
+    mmio_write(RTC_SWD_CONF_REG, mmio_read(RTC_SWD_CONF_REG) | RTC_SWD_AUTO_FEED_EN);
+    mmio_write(RTC_SWD_WPROTECT_REG, 0u);
+
+    /* Timer Group 0 main watchdog */
+    mmio_write(TIMG0_WDTWPROTECT_REG, TIMG_WDT_WKEY);
+    mmio_write(TIMG0_WDTCONFIG0_REG, 0u);
+    mmio_write(TIMG0_WDTWPROTECT_REG, 0u);
+}
+
+/* A crude visible pause so the alternation is slow enough to read. */
+static void busy_wait(volatile uint32_t loops)
+{
+    while (loops--)
+        __asm__ volatile("");
+}
+
+static void thread_a(void)
+{
+    for (;;) {
+        kprintf("A");
+        busy_wait(4000000u);
+        yield();
+    }
+}
+
+static void thread_b(void)
+{
+    for (;;) {
+        kprintf("B");
+        busy_wait(4000000u);
+        yield();
+    }
+}
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+
+    uart_puts("\n\n=== Ember OS — cooperative threads ===\n");
+    uart_puts("two threads take turns via yield(): expect ABABAB...\n");
+
+    thread_create(thread_a);
+    thread_create(thread_b);
+    scheduler_start();        /* hands control to thread_a; never returns */
+
+    for (;;) { }              /* unreachable */
+}</code></pre>
+
+  <p>Two new files join the build — the context switch and the thread/scheduler module. Add their
+  objects to the <code>OBJS</code> line of the Makefile (Chapter 9):</p>
+  <pre><code>OBJS = arch/riscv32/boot.o arch/riscv32/trap.o arch/riscv32/switch.o \
+       kernel/main.o kernel/trap.o kernel/thread.o \
+       drivers/uart.o drivers/timer.o</code></pre>
+  <p>(<code>trap.o</code> and <code>timer.o</code> are still built from Chapter 10; this cooperative
+  demo simply doesn't enable interrupts yet — they return in Chapter 12.)</p>
+
+  <h3>What you should see</h3>
+  <p>Build, flash, and open the serial monitor at 115200 baud (Chapter 9). After the banner, the two
+  threads alternate forever:</p>
+  <pre><code>=== Ember OS — cooperative threads ===
+two threads take turns via yield(): expect ABABAB...
+ABABABABABAB...</code></pre>
+  <p>A strict <code>ABAB…</code> is the proof: each thread runs, hands off through
+  <code>context_switch</code>, and later resumes exactly where it paused. You built multitasking on a
+  single core, from nothing.</p>
+  <table>
+    <tr><th>Symptom</th><th>Likely cause</th></tr>
+    <tr><td>Only <code>A</code> repeats (never <code>B</code>)</td><td>The switch isn't happening — check that <code>yield()</code> calls <code>context_switch</code>, and that both threads are created before <code>scheduler_start()</code>.</td></tr>
+    <tr><td>Crash / panic right after the banner</td><td>The offsets in <code>switch.S</code> don't match <code>struct context</code>, or the stack isn't 16-byte aligned — re-check both.</td></tr>
+    <tr><td>A few letters, then garbage or silence</td><td>A thread's stack overflowed — raise <code>STACK_BYTES</code> — or the <code>ra</code>/<code>sp</code> seeding in <code>thread_create</code> is wrong.</td></tr>
+  </table>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux switches threads with the same core move. Its <code>switch_to()</code> drops into a small
+    per-architecture assembly routine (<code>__switch_to</code>) that saves the outgoing task's
+    callee-saved registers and stack pointer into its <code>task_struct</code> and loads the
+    incoming one's — exactly our <code>context_switch</code>, just storing into a big task structure
+    instead of a tiny <code>struct context</code>. The differences are all <em>around</em> the switch:
+    a real scheduler (Linux's CFS/EEVDF) decides <em>who</em> runs next by priority and fairness
+    rather than plain round-robin, and switches are <em>preemptive</em> — the timer forces them. Which
+    is exactly where we head next.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 11 — Takeaways</h3>
+  <ul>
+    <li>A <strong>thread</strong> is an independent flow with its own <strong>stack</strong> and
+    register values; its saved register snapshot is its <strong>context</strong>.</li>
+    <li>One CPU runs one thread at a time; <strong>multitasking</strong> is switching between them
+    fast enough that they appear simultaneous.</li>
+    <li>A <strong>cooperative</strong> switch happens inside <code>yield()</code>, so it only needs to
+    save the <strong>callee-saved</strong> registers (<code>ra</code>, <code>sp</code>,
+    <code>s0–s11</code>) — the opposite set from Chapter 10's asynchronous trap.</li>
+    <li><code>context_switch</code> stores the old context, loads the new, and its final
+    <code>ret</code> <strong>returns into a different thread</strong>.</li>
+    <li>A new thread is launched by <strong>fabricating a context</strong> (<code>ra = entry</code>,
+    <code>sp =</code> top of its own stack) so the first switch lands at its function.</li>
+    <li>The saved <code>ra</code> is "return into <code>yield()</code>," which is what lets a resumed
+    thread continue exactly where it paused.</li>
+    <li>This is <strong>cooperative</strong>: a thread runs until it yields. Forcing switches is next.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 12: <strong>Preemptive Scheduling</strong>, where the timer
+  interrupt from Chapter 10 drives the context switch — so threads take turns automatically, even if
+  they never call <code>yield()</code>.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 11 of 15 · a living book, written as we build.</p>
 </section>
 
 </div>
