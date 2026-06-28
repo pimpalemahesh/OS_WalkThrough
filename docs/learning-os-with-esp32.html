@@ -140,6 +140,23 @@
     the drill”) so nobody has to understand the wiring of every machine.
   </div>
 
+  <p>The same idea, drawn as three layers — requests flow <em>down</em>, and the OS does the
+  managing and translating in the middle:</p>
+  <pre><code>  ┌───────────────────────────────────────────────┐
+  │   your programs / tasks   (blink, shell, …)     │
+  └───────────────────────────────────────────────┘
+                     │   simple requests ("I need the timer")
+                     ▼
+  ┌───────────────────────────────────────────────┐
+  │   OPERATING SYSTEM   (kernel + services)        │   ← manages &amp; abstracts
+  │   scheduler · memory · drivers · interrupts     │
+  └───────────────────────────────────────────────┘
+                     │   reads/writes hardware registers
+                     ▼
+  ┌───────────────────────────────────────────────┐
+  │   hardware:   CPU · memory · timer · pins · …   │
+  └───────────────────────────────────────────────┘</code></pre>
+
   <h3>What does an OS concretely <em>do</em>?</h3>
 
   <p>Across operating systems big and small, the same handful of responsibilities show
@@ -155,6 +172,16 @@
     <tr><td>Interrupt handling</td><td>How does the system react instantly when hardware shouts “something happened”?</td></tr>
     <tr><td>(Bigger OSes) Files, processes, networking, users</td><td>Long-term storage, isolation between programs, talking to other machines, security.</td></tr>
   </table>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    The “provide abstractions” job is most of what you actually use day to day. On Linux, reading a
+    file is just <code>open()</code> then <code>read()</code> — you never touch the disk controller,
+    name a physical sector, or care whether it's an SSD or a USB stick. The OS folds all of that into
+    one tidy idea: “a file.” Ember does the same thing at a tiny scale — it will hand your code clean
+    ideas like a “task” or a “message” instead of raw registers. Same instinct, thousands of lines
+    instead of millions.
+  </div>
 
   <h3>The kernel vs. the operating system</h3>
 
@@ -358,6 +385,7 @@
     <tr><td><code>sp</code></td><td>“Stack pointer” — remembers the top of the scratch area called the stack (Chapter 6).</td></tr>
     <tr><td><code>a0</code>, <code>a1</code>…</td><td>Carry values into and out of functions; also general scratch.</td></tr>
     <tr><td><code>ra</code></td><td>“Return address” — where a function should jump back to when it finishes.</td></tr>
+    <tr><td><code>gp</code></td><td>“Global pointer” — points into your data so the CPU can reach nearby global variables in a single step (Chapter 5).</td></tr>
   </table>
 
   <p>That's all a register is: a named slot for one number. We'll use them by name when
@@ -422,13 +450,16 @@
 
   <p>A rough sketch of the ESP32-C3's address space (don't memorize the numbers — just
   notice that <em>different regions mean different things</em>):</p>
-  <table>
-    <tr><th>Address region (hex)</th><th>What lives there</th></tr>
-    <tr><td>around <code>0x3FC8_0000</code></td><td>RAM, seen as data</td></tr>
-    <tr><td>around <code>0x4038_0000</code></td><td>The same RAM, seen as code</td></tr>
-    <tr><td>around <code>0x4200_0000</code></td><td>Flash (your stored program)</td></tr>
-    <tr><td>around <code>0x6000_0000</code></td><td>Peripheral control panels (MMIO)</td></tr>
-  </table>
+  <pre><code>                  ┌───────────────────────────────┐
+   0x6000_0000    │  peripheral control panels     │  devices, not memory (MMIO)
+                  ├───────────────────────────────┤
+   0x4200_0000    │  flash — your stored program   │
+                  ├───────────────────────────────┤
+   0x4038_0000    │  RAM, seen as CODE             │ ┐ the SAME RAM, reached
+                  ├───────────────────────────────┤ │ through two address ranges
+   0x3FC8_0000    │  RAM, seen as DATA             │ ┘ (we'll see why in Chapter 5)
+                  └───────────────────────────────┘
+                  (higher addresses at the top)</code></pre>
   <p>We'll explain why RAM appears at two different addresses when we write the memory
   map in Chapter 5 — it's a quirk of this chip worth understanding, not a typo.</p>
 
@@ -466,6 +497,17 @@
     relies on <em>placement</em> (deciding where things go) rather than hardware
     protection. This is exactly why the <strong>linker script</strong> (Chapter 5) is so
     central for us — with no MMU, <em>we</em> are the memory manager.
+  </div>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    On Linux or Windows the MMU gives every program its own <em>virtual</em> address space:
+    program A literally cannot see program B's memory, and the same address number means a
+    different byte in each program, which the MMU translates to real memory on every access. Ember
+    has none of that — there is one real address space everyone shares, so a given RAM address
+    points to the very same byte no matter which task reads it. Simpler to picture, but a bug in one
+    task can scribble over another's data, so we rely on care and careful placement instead of
+    hardware walls.
   </div>
 
   <h3>Privilege: who's allowed to do what</h3>
@@ -527,8 +569,9 @@
     <tr><td><strong>Machine code</strong></td><td><code>0x00450513</code></td><td>The CPU. Pure numbers — the only thing it truly runs.</td></tr>
   </table>
 
-  <p>Those three rows are <em>the same instruction</em>, written three ways. The whole
-  job of our tools is to walk your code down that table, from the top row to the bottom.</p>
+  <p>Those three rows are <em>the same instruction</em>, written three ways — and you never have to
+  work out those machine-code numbers yourself; the tools do it for you. The whole job of our tools
+  is to walk your code down that table, from the top row to the bottom.</p>
 
   <div class="box analogy">
     <span class="tag">Analogy</span>
@@ -606,6 +649,19 @@
     “see page ___.”
   </div>
 
+  <p>Concretely, when code in one file calls something defined in another, the linker is what
+  connects them and writes in the real address:</p>
+  <pre><code>  file A (calls foo)             file B (defines foo)
+  ┌───────────────────┐         ┌───────────────────┐
+  │  ... call ___ ...  │ needs    │  foo:             │ provides
+  │          ▲  "foo"  │  "foo"   │     ...code...    │  "foo"
+  └───────────────────┘         └───────────────────┘
+            │                              │
+            └──────────▶  linker  ◀────────┘
+                            │  decides foo lives at, say, 0x40380120
+                            ▼
+                ... call 0x40380120 ...     ← the blank, filled in</code></pre>
+
   <p>The linker's output is a complete, runnable program, saved in a standard file
   format called <strong>ELF</strong>. (ELF is simply the name of that file format — the
   way <code>.jpg</code> is a format for pictures. You don't need to know its details;
@@ -621,6 +677,16 @@
   conversion: a separate tool repackages the ELF into that simpler image. That image is
   what we actually write onto the chip's flash. We'll see exactly how — and which tool
   does it — in Chapter 4 (Booting).</p>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    On Linux or Windows, launching a program isn't just “run the file”: a <em>loader</em> copies the
+    ELF into memory, and a <em>dynamic linker</em> wires it up to shared libraries (the
+    <code>.so</code>/<code>.dll</code> files many programs reuse) — so a little linking happens
+    <em>every</em> time you start the app. Ember has no loader and no shared libraries: we link
+    everything once, ahead of time, into one flat image the chip runs directly. Simpler, and nothing
+    happens at startup that we didn't bake in ourselves.
+  </div>
 
   <h3>The toolchain — and “cross-compiling”</h3>
 
@@ -813,6 +879,28 @@
     get our image onto the chip in the first place. Once it's there, every reset follows
     the boot story above: ROM → load our image → jump to Ember's first instruction.
   </div>
+
+  <p>Here is that entire boot story in one picture — from power-on to the kernel running:</p>
+  <pre><code>   power on
+      │
+      ▼
+  ┌─────────────────────────────┐
+  │ ROM bootloader (in silicon)  │   always runs first
+  └─────────────────────────────┘
+      │   1. find the image in flash
+      │   2. read its header: where each piece goes + the entry point
+      ▼
+  ┌───────────────────────┐   copy each piece    ┌──────────────────────┐
+  │ flash: [header|pieces] │ ───────────────────▶ │ RAM: pieces in place │
+  └───────────────────────┘   to its RAM address  └──────────────────────┘
+      │   3. jump to the entry point
+      ▼
+  ┌─────────────────────────────┐
+  │ Ember's first instruction    │   startup code (Ch 6) prepares the bare CPU
+  └─────────────────────────────┘
+      │
+      ▼
+   the kernel runs</code></pre>
 
   <h3>The bigger picture: how other computers boot</h3>
 
@@ -1137,6 +1225,8 @@ MEMORY {
   32-bit values (4 bytes) most happily when they sit on 4-byte boundaries, so we line
   things up neatly before placing them. (The <code>ALIGN(16)</code> near the end does the
   same thing, rounding to 16, for the stack.)</p>
+  <pre><code>  ...0   ...4   ...8   ...C    ✓ a multiple of 4 — the CPU likes these
+  ...1   ...2   ...3   ...7    ✗ not a multiple of 4</code></pre>
 
   <h3>Symbols: the bridge between the script and our code</h3>
 
@@ -1245,6 +1335,19 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
     they never overlap.
   </div>
 
+  <p>One detail about the addresses. The data door's range <em>starts</em> at
+  <code>0x3FC8_0000</code>, yet we set the data region's <code>ORIGIN</code> to
+  <code>0x3FCA_0000</code> — <code>0x20000</code> higher. That's deliberate, not a mistake: the
+  <em>low</em> half of the shared RAM is where the code physically sits, so data has to start above
+  it. Drawn once, with both doors labelled:</p>
+  <pre><code>   the shared RAM, split into two halves we use
+   ────────────────────────────────────────────────────────────────────
+   offset 0x00000 ─┬─ CODE  (low half)   via IRAM door 0x40380000 + offset
+                   │                       → code starts at 0x40380000
+   offset 0x20000 ─┼─ DATA  (high half)  via DRAM door 0x3FC80000 + offset
+                   │                       → data starts at 0x3FC80000 + 0x20000
+   offset 0x40000 ─┴─ (end)                                = 0x3FCA0000</code></pre>
+
   <p>That's the only reason our two regions sit at those particular addresses: they're two
   doors into the chip's RAM, and we deliberately point them at non-overlapping halves so
   code and data can't clobber each other. Don't worry about the exact numbers — just hold
@@ -1260,6 +1363,20 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
     <li>It creates <strong>symbols</strong> that our startup code (Chapter 6) uses to
     finish setting up.</li>
   </ul>
+
+  <p>And here is the layout it produces — the memory map this whole chapter was about. The two
+  regions are the two “doors” from the diagram above; the labels on the right are the boundary
+  symbols the startup code will read:</p>
+  <pre><code>   iram region — the code half of RAM      (from 0x40380000)
+   │ .text.boot    (_start) — placed first
+   │ .text         all the rest of the code
+
+   dram region — the data half of RAM      (from 0x3FCA0000)
+   │ .rodata       constants
+   │ .data         variables that start with a value   ← _data_start
+   │ .bss          variables that start at zero         ← _bss_start .. _bss_end
+   │ · · ·  free space  · · ·
+   │ stack — grows downward  ↓                          ← _stack_top (top of dram)</code></pre>
 
   <hr>
 
@@ -1473,7 +1590,9 @@ _start:
 
   <p><strong>Step 4 — zero the <code>.bss</code>.</strong> Recall <code>.bss</code> holds
   globals that must start at 0, and the image stores no bytes for them — so we zero that
-  region ourselves, with a loop. The loop walks an address (<code>a0</code>) from
+  region ourselves, with a loop. <em>Skip this</em>, and a global you assumed starts at
+  <code>0</code> would instead hold whatever random bytes were sitting in RAM at power-on — a
+  classic, maddening bug. The loop walks an address (<code>a0</code>) from
   <code>_bss_start</code> to <code>_bss_end</code>, writing 0 at each step:</p>
 
   <pre><code>    la   a0, _bss_start   # a0 = current address
@@ -1504,7 +1623,9 @@ while (dst &lt; _data_end)
     *dst++ = *src++;</code></pre>
 
   <p>(In our RAM-only setup the stored and run addresses are the same, so this copies bytes
-  onto themselves — harmless, and exactly the code we'd need the moment we use flash.)</p>
+  onto themselves — harmless, and exactly the code we'd need the moment we use flash. Once data
+  really lives in flash, <em>skipping</em> this step would leave every initialized global — like
+  <code>count = 5</code> — holding garbage instead of its value.)</p>
 
   <p><strong>Step 6 — into C.</strong> <code>call kernel_main</code> jumps to our first C
   function (we'll write <code>kernel_main</code> in the next chapters) and remembers where
@@ -1868,7 +1989,14 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
 #define RTC_WDTCONFIG0_REG        (RTC_CNTL_BASE + 0x090u)
 #define RTC_WDTWPROTECT_REG       (RTC_CNTL_BASE + 0x0A8u)
 #define RTC_WDT_WKEY              0x50D83AA1u
-...                              (a "super" watchdog, and a timer-block watchdog, follow)</code></pre>
+#define RTC_SWD_CONF_REG          (RTC_CNTL_BASE + 0x0ACu)
+#define RTC_SWD_WPROTECT_REG      (RTC_CNTL_BASE + 0x0B0u)
+#define RTC_SWD_WKEY              0x8F1D312Au
+#define RTC_SWD_AUTO_FEED_EN      (1u &lt;&lt; 31)
+#define TIMG0_BASE                0x6001F000u
+#define TIMG0_WDTCONFIG0_REG      (TIMG0_BASE + 0x048u)
+#define TIMG0_WDTWPROTECT_REG     (TIMG0_BASE + 0x064u)
+#define TIMG_WDT_WKEY             0x50D83AA1u</code></pre>
   <p>There are three watchdogs (one in the always-on “RTC” clock block, a “super” one, and one inside a timer block).
   Each <code>_WKEY</code> is a special number you must write to the watchdog's “write-protect”
   companion register to <em>unlock</em> it before any change — a guard against accidental
@@ -1894,7 +2022,7 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
   <code>volatile</code> marking — and the odd-looking empty instruction
   <code>__asm__ volatile("")</code> — are there so the compiler doesn't “optimize away” the
   loop for looking pointless; we actually want that wasted time. It's not accurate timing —
-  real delays arrive with the timer in Chapter 9.</p>
+  real delays arrive with the timer in Chapter 10.</p>
 
   <p><strong><code>watchdogs_disable</code> — switch off the safety timers.</strong> Each
   watchdog follows the same three-step dance, shown here for the first one:</p>
@@ -1951,6 +2079,15 @@ static void gpio_clear(uint32_t pin) { mmio_write(GPIO_OUT_W1TC_REG, 1u &lt;&lt;
   <p>Disable the watchdogs, set the pin up once, then loop forever: on, wait, off, wait. A
   complete, working program — an LED blinking under an OS we wrote from nothing.</p>
 
+  <div class="box esp">
+    <span class="tag">When you'll see it blink</span>
+    This is our first complete program — milestone <strong>M0: boot &amp; blink</strong>. We can't
+    run it just yet: installing the toolchain, building the image, and flashing the board are
+    Chapter 9's job. Once we get there, this code drives the LED on GPIO4 steadily — on, off, on,
+    off — slowly enough to watch. (We give Ember a voice over serial first in Chapter 8, then build
+    and run everything in Chapter 9, where you'll also find what to do if it doesn't light up.)
+  </div>
+
   <h3>Reading from hardware (inputs)</h3>
 
   <p>So far we've only <em>written</em> to hardware. But talking goes both ways — often we need
@@ -1959,14 +2096,18 @@ static void gpio_clear(uint32_t pin) { mmio_write(GPIO_OUT_W1TC_REG, 1u &lt;&lt;
   their current level; reading it and checking our pin's bit tells us the state. If we wanted
   to read a button, it would look like this:</p>
 
-  <pre><code>/* Is the pin currently high?  (e.g. reading a button) */
+  <pre><code>/* The pins' input register — one more address from the TRM. */
+#define GPIO_IN_REG  (GPIO_BASE + 0x03Cu)
+
+/* Is the pin currently high?  (e.g. reading a button) */
 static int gpio_get(uint32_t pin)
 {
     return (mmio_read(GPIO_IN_REG) &gt;&gt; pin) &amp; 1u;
 }</code></pre>
 
-  <p>(<code>GPIO_IN_REG</code> is the pins' input register — one more address from the TRM,
-  which we'd add to the header next to the others.) Two ideas here mirror the output side:</p>
+  <p>Reading inputs isn't needed for the blink, so treat this as a preview — when we add button
+  handling later, <code>GPIO_IN_REG</code> joins <code>lib/esp32c3.h</code> alongside the other GPIO
+  registers. Two ideas here mirror the output side:</p>
   <ul>
     <li><strong>Testing a bit.</strong> Earlier we <em>set</em> a bit with
     <code>1u &lt;&lt; pin</code>. To <em>check</em> a bit we use <code>&amp;</code> (bitwise
@@ -2042,10 +2183,12 @@ static int gpio_get(uint32_t pin)
   parts</strong> (no LED, no wires — just the cable that's already plugged in).</p>
 
   <div class="box esp">
-    <span class="tag">Already proven on real silicon</span>
-    Everything in this chapter is code we flashed onto a real ESP32-C3 and watched run — it
-    printed <code>tick 0</code>, <code>tick 1</code>, … over the serial port. So as you read,
-    know it's not theory: this is the exact program running on the board.
+    <span class="tag">Where this fits</span>
+    This is milestone <strong>M1: serial console</strong>, built on top of M0's blink. We add three
+    things: the UART register names in <code>lib/esp32c3.h</code>, a new driver
+    <code>drivers/uart.c</code> (with its header <code>drivers/uart.h</code>), and a
+    <code>kernel_main</code> that prints. As with M0, we build and flash it in Chapter 9 — that's
+    where you'll watch the words appear over the serial port.
   </div>
 
   <h3>What is a “serial console”?</h3>
@@ -2113,10 +2256,11 @@ static int gpio_get(uint32_t pin)
   <code>drivers/uart.c</code>, with a small header <code>drivers/uart.h</code> that the kernel
   includes. Keeping drivers out of the kernel's entry point keeps <code>kernel_main</code>
   small and the driver reusable — which is exactly why our project has a <code>drivers/</code>
-  directory. The header just declares what the driver offers to the rest of the OS:</p>
+  directory. The header is the driver's <em>interface</em> — it declares what the driver offers to
+  the rest of the OS:</p>
 
-  <pre><code>/* drivers/uart.h */
-void uart_putc(char c);             /* send one byte                      */
+  <p><strong>drivers/uart.h</strong></p>
+  <pre><code>void uart_putc(char c);             /* send one byte                      */
 void uart_puts(const char *s);      /* send a string ('\n' becomes CR+LF) */
 void kprintf(const char *fmt, ...); /* tiny printf: %c %s %d %u %x %%      */</code></pre>
 
@@ -2231,8 +2375,8 @@ void kprintf(const char *fmt, ...)
 
   <p><strong><code>uart_putu</code> — print a number.</strong> Computers give us a number's
   digits <em>backwards</em>: repeatedly taking “value mod base” yields the <em>last</em> digit
-  first. So we stash digits in a small buffer as we peel them off, then print the buffer in
-  reverse. <code>base</code> 10 gives decimal; 16 gives hex (with <code>a–f</code> for 10–15).
+  first. So we stash digits in a small buffer (11 chars — a 32-bit value is at most 10 digits, with
+  one to spare) as we peel them off, then print the buffer in reverse. <code>base</code> 10 gives decimal; 16 gives hex (with <code>a–f</code> for 10–15).
   This is the first time we've needed a scratch array and a loop with real logic — a tiny taste
   of writing a standard-library function ourselves, since we have no library.</p>
 
@@ -2262,10 +2406,18 @@ void kprintf(const char *fmt, ...)
 
   <h3>What it looks like running</h3>
 
-  <p>We build, flash, and watch this in the very next chapter (Building &amp; Running) — it's
-  where the toolchain and Makefile come in. Once you do, you'll see the banner followed by
-  <code>tick 0</code>, <code>tick 1</code>, … scrolling by, and <em>that</em> is your OS running
-  on real silicon and talking to you.</p>
+  <p>We build, flash, and watch this in the very next chapter (Building &amp; Running) — it's where
+  the toolchain and Makefile come in, and <code>drivers/uart.c</code> joins the build there as a new
+  object file. Once you do, the serial monitor (at 115200 baud) shows:</p>
+  <pre><code>=== Ember OS — M1: serial console ===
+Hello! We booted ourselves and can now talk over UART.
+tick 0
+tick 1
+tick 2
+...</code></pre>
+  <p>Those <code>tick</code>s scrolling by are your OS running on real silicon and talking to you.
+  (If the text comes out garbled or stair-steps down the screen, that's a serial setting — Chapter 9
+  lists what to check.)</p>
 
   <hr>
 
@@ -2281,8 +2433,9 @@ void kprintf(const char *fmt, ...)
     <code>uart_putu</code>, and <code>kprintf</code> are built on top — including writing our own
     number-formatting and a <strong>variadic</strong> <code>printf</code> from scratch (no
     library).</li>
-    <li>This was our <strong>first no-parts hardware test</strong>: flash, open a serial monitor,
-    watch the <code>tick</code>s — proof the OS runs on real silicon.</li>
+    <li>The serial console is our <strong>first no-parts hardware test</strong>: flash, open a
+    serial monitor, watch the <code>tick</code>s — proof the OS runs on real silicon (we do it in
+    Chapter 9).</li>
   </ul>
 
   <p class="next">Next up — Chapter 9: <strong>Building &amp; Running</strong> — the toolchain, the
@@ -2458,6 +2611,19 @@ tick 2
 ...</code></pre>
   <p>That scrolling output <em>is</em> the operating system you built, from nothing, running on
   real silicon and talking back to you. 🎉</p>
+
+  <h3>When it doesn't work</h3>
+  <p>The first build-and-flash rarely goes perfectly. The good news is the symptom usually points
+  straight at the cause:</p>
+  <table>
+    <tr><th>Symptom</th><th>Likely cause &amp; fix</th></tr>
+    <tr><td><code>riscv64-unknown-elf-gcc: command not found</code></td><td>The toolchain isn't installed, or uses a different prefix — install it, or run <code>make CROSS=your-prefix-</code>.</td></tr>
+    <tr><td>Build error mentioning <code>zicsr</code> or a CSR</td><td>You have GCC 12 or newer — change <code>ARCH</code> to <code>-march=rv32imc_zicsr_zifencei</code>.</td></tr>
+    <tr><td><code>make flash</code> can't open the port / permission denied</td><td>Wrong <code>PORT</code> (try <code>make flash PORT=/dev/ttyACM0</code>); or you're not in the <code>dialout</code> group (<code>sudo usermod -aG dialout $USER</code>, then log out and back in); or the board isn't in download mode — hold <strong>BOOT</strong>, tap <strong>RST</strong>, retry.</td></tr>
+    <tr><td>Flashes fine, but the monitor shows nothing</td><td>Monitor on the wrong port or baud, or you didn't reset — press <strong>RST</strong> to restart and catch the banner.</td></tr>
+    <tr><td>Output is garbled / random characters</td><td>Baud-rate mismatch — it must be <strong>115200</strong>.</td></tr>
+    <tr><td>Banner prints, then the board resets every few seconds</td><td>A watchdog is still armed — make sure <code>watchdogs_disable()</code> runs first in <code>kernel_main</code> (Chapter 7).</td></tr>
+  </table>
 
   <div class="box esp">
     <span class="tag">Your board may differ</span>
