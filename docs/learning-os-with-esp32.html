@@ -89,6 +89,7 @@
     <li><a class="done" href="#ch9">Building &amp; Running (Toolchain, Makefile, Flash)</a></li>
     <li><a class="done" href="#ch10">Interrupts &amp; Exceptions</a></li>
     <li><a class="done" href="#ch11">Threads &amp; the Context Switch</a></li>
+    <li><a class="done" href="#ch12">Preemptive Scheduling</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
     <li><a class="soon">Synchronization</a></li>
@@ -128,8 +129,8 @@
         <em>who is allowed to use a device</em>.</td></tr>
     <tr><td><strong>Provide abstractions</strong></td>
         <td>Instead of forcing every program to know the exact hardware, the OS offers
-        clean, reusable ideas: a “task,” a “file,” a “message.” Programs use those
-        instead of poking hardware directly.</td></tr>
+        clean, reusable ideas: a “task” (one running activity — we build these in Chapter 11), a
+        “file,” a “message.” Programs use those instead of poking hardware directly.</td></tr>
   </table>
 
   <div class="box analogy">
@@ -177,8 +178,9 @@
   <div class="box bigos">
     <span class="tag">How big OSes do it</span>
     The “provide abstractions” job is most of what you actually use day to day. On Linux, reading a
-    file is just <code>open()</code> then <code>read()</code> — you never touch the disk controller,
-    name a physical sector, or care whether it's an SSD or a USB stick. The OS folds all of that into
+    file is just <code>open()</code> then <code>read()</code> — calls that cross from your program
+    into the kernel (each such crossing is a <strong>system call</strong>). You never touch the disk
+    controller, name a physical sector, or care whether it's an SSD or a USB stick. The OS folds all of that into
     one tidy idea: “a file.” Ember does the same thing at a tiny scale — it will hand your code clean
     ideas like a “task” or a “message” instead of raw registers. Same instinct, thousands of lines
     instead of millions.
@@ -395,7 +397,9 @@
   <h3>Bits, bytes, and why everything's in hex</h3>
 
   <p>Everything in a computer is built from <strong>bits</strong>. A bit is a single
-  tiny switch that is either <strong>0 or 1</strong>. Bits are grouped:</p>
+  tiny switch that is either <strong>0 or 1</strong> — physically just a wire held at one of two
+  voltages (a small positive voltage means 1, ground means 0; in Chapter 7 we'll drive real pins
+  exactly this way). Bits are grouped:</p>
   <ul>
     <li>8 bits = 1 <strong>byte</strong> (can hold a value from 0 to 255).</li>
     <li>On our 32-bit CPU, 4 bytes = 32 bits = 1 <strong>word</strong> — the size the
@@ -408,6 +412,28 @@
   recognize that <code>0x60004000</code> is simply “a number, written in hex,” usually
   an address. Why hex? Because one hex digit packs exactly four bits, so hex lines up
   neatly with how the hardware groups bits.</p>
+
+  <p>Here's that whole idea in one table — each hex digit is exactly four bits:</p>
+  <pre><code>  hex  bits       hex  bits       hex  bits       hex  bits
+   0   0000        4   0100        8   1000        C   1100
+   1   0001        5   0101        9   1001        D   1101
+   2   0010        6   0110        A   1010        E   1110
+   3   0011        7   0111        B   1011        F   1111</code></pre>
+  <p>To read a hex number as bits, just expand each digit. For example <code>0x6A</code> is
+  <code>0110 1010</code> — one byte. A longer value like <code>0x60004000</code> is simply eight of
+  these 4-bit groups in a row. You'll almost never convert by hand, but knowing that <em>one hex digit
+  = four bits</em> is exactly what lets you look at a register value and see which bits are set — which
+  is most of what we do from Chapter 5 on.</p>
+
+  <div class="box note">
+    <span class="tag">Which byte comes first: endianness</span>
+    A 32-bit word is four bytes, so it lives at four consecutive addresses — and there's a choice about
+    which end goes at the lowest address. <strong>Little-endian</strong> puts the least-significant byte
+    first; <strong>big-endian</strong> puts the most-significant first. The ESP32-C3 (like most RISC-V
+    and all x86 chips) is <strong>little-endian</strong>. You rarely have to think about it — until you
+    dump memory byte-by-byte and a number looks “backwards.” For now just know the word and which way
+    our chip leans.
+  </div>
 
   <h3>Two kinds of memory: RAM and flash</h3>
 
@@ -468,8 +494,9 @@
 
   <p>A CPU needs a steady beat to step through its instructions, one after another.
   That beat is called the <strong>clock</strong>. The ESP32-C3's clock can beat up to
-  <strong>160 million times a second</strong> (this is what “160 MHz” means). On each
-  beat, the CPU makes a little progress. But here's the catch: the CPU can only work on
+  <strong>160 million times a second</strong> (this is what “160 MHz” means) — that's one beat every
+  <strong>6 nanoseconds</strong> (a beat every six billionths of a second, on the order of a hundred
+  million simple instructions per second). On each beat, the CPU makes a little progress. But here's the catch: the CPU can only work on
   <strong>one instruction at a time</strong>. So no matter how fast it is, it can still
   only do <em>one</em> task at any given moment. When several tasks all want to run,
   they have to <strong>take turns</strong> sharing the CPU — and deciding how they take
@@ -574,6 +601,12 @@
   work out those machine-code numbers yourself; the tools do it for you. The whole job of our tools
   is to walk your code down that table, from the top row to the bottom.</p>
 
+  <p>That bottom number isn't arbitrary, either: a machine instruction is a tight <em>packing</em> of
+  fields — which operation, which registers, what constant — squeezed into those 32 bits.
+  <code>addi a0, a0, 4</code> became <code>0x00450513</code> by encoding "add," the register
+  <code>a0</code>, and the number 4 into fixed bit positions. You'll never decode these by hand, but
+  it helps to know machine code is <em>structured</em>, not magic.</p>
+
   <div class="box analogy">
     <span class="tag">Analogy</span>
     Imagine you write a recipe in plain English, but your kitchen is run by a robot that
@@ -662,6 +695,22 @@
                             │  decides foo lives at, say, 0x40380120
                             ▼
                 ... call 0x40380120 ...     ← the blank, filled in</code></pre>
+
+  <h3>Why programs split into <code>.h</code> and <code>.c</code> files</h3>
+  <p>That "compile each file alone, then link" model is exactly <em>why</em> C code comes in two kinds
+  of files. When the compiler works on one <code>.c</code> file it sees <em>only that file</em>. So if
+  your code calls <code>foo()</code> whose body lives in another file, the compiler still needs to know
+  <code>foo</code>'s <em>shape</em> — what it takes and returns — to generate a correct call. That
+  "shape without the body" is a <strong>declaration</strong>; the body is the
+  <strong>definition</strong>:</p>
+  <pre><code>  declaration (the shape):   int foo(int x);           &lt;- goes in a .h header
+  definition  (the body):    int foo(int x) { ... }    &lt;- goes in a .c file</code></pre>
+  <p>We gather declarations into a <strong>header file</strong> (<code>.h</code>) and
+  <code>#include</code> it wherever we call across files. The header promises "a thing of this shape
+  exists somewhere"; the compiler trusts it and leaves a blank; the linker later fills that blank with
+  the real address of the definition. So a header is a module's <strong>contract</strong> — its public
+  shape — and the matching <code>.c</code> is the private implementation. That's the pattern behind
+  every <code>.h</code>/<code>.c</code> pair we write from here on.</p>
 
   <p>The linker's output is a complete, runnable program, saved in a standard file
   format called <strong>ELF</strong>. (ELF is simply the name of that file format — the
@@ -1067,6 +1116,19 @@
     <tr><td><code>PROVIDE(x = …)</code></td><td>define a symbol <code>x</code>, but only if nothing else already did</td></tr>
   </table>
 
+  <h3>How one section gets placed: the <code>&gt; region</code> shape</h3>
+  <p>Before the full script, here's the one pattern that makes all of it readable. Inside
+  <code>SECTIONS</code>, every entry has the same shape: name an output section, list what to
+  <em>gather</em> into it, and say which region to <em>put</em> it in.</p>
+  <pre><code>  .text :            &lt;- the output section we're building ("all the code")
+  {
+      *(.text*)      &lt;- gather: pull matching pieces from every input file
+  } &gt; iram          &lt;- placement: drop the result into the "iram" region</code></pre>
+  <p>The <code>&gt;</code> is the key symbol — read it as "<em>put this section into that region</em>."
+  So the lines above mean "collect all the code and place it in iram." Every entry in the real script
+  follows this same <em>gather → place</em> shape; once you see it, the whole file is just that pattern
+  repeated for code, constants, and data.</p>
+
   <h3>The complete linker script</h3>
 
   <p>Here is the <strong>complete</strong> linker script, comments and all. It looks
@@ -1222,10 +1284,12 @@ MEMORY {
   file.</p>
 
   <p>You'll also see lines like <code>. = ALIGN(4);</code> in the script. <code>ALIGN(4)</code>
-  nudges the location counter forward to the next multiple of 4. Why bother? The CPU reads
-  32-bit values (4 bytes) most happily when they sit on 4-byte boundaries, so we line
-  things up neatly before placing them. (The <code>ALIGN(16)</code> near the end does the
-  same thing, rounding to 16, for the stack.)</p>
+  nudges the location counter forward to the next multiple of 4. Why bother? Memory hardware hands out
+  data in fixed-size, aligned chunks (say, four bytes at a time). A 4-byte value that sits neatly on a
+  4-byte boundary is fetched in <em>one</em> access; one that straddles the line between two chunks
+  needs <em>two</em> — and some CPUs refuse outright and raise a fault. So we line values up on their
+  natural boundary before placing them. (The <code>ALIGN(16)</code> near the end does the same, rounding
+  to 16, for the stack — the RISC-V calling convention wants the stack 16-byte aligned.)</p>
   <pre><code>  ...0   ...4   ...8   ...C    ✓ a multiple of 4 — the CPU likes these
   ...1   ...2   ...3   ...7    ✗ not a multiple of 4</code></pre>
 
@@ -1292,7 +1356,9 @@ MEMORY {
   <pre><code>PROVIDE(__global_pointer$ = _data_start + 0x800);</code></pre>
 
   <p>The last line defines <code>__global_pointer$</code>, the value of a register called
-  <code>gp</code>. Three short ideas explain it:</p>
+  <code>gp</code>. <em>This one is a performance optimization — safe to skim on a first read.</em> The
+  short version: <code>gp</code> points into your data so a nearby global can be reached in a single
+  instruction. If you want the full picture, three short ideas explain it:</p>
   <ul>
     <li><strong>It doesn't reserve memory.</strong> <code>gp</code> is just a register
     holding an address, so it can't “overlap” with anything — it's <em>meant</em> to point
@@ -1443,6 +1509,65 @@ _data_start                  gp = _data_start + 0x800        _data_start + 0x100
     Take a bare CPU and make it ready to run C: set up the stack, make sure globals have
     their correct starting values, then hand off to our first C function.
   </div>
+
+  <h3>The stack — and what a function call really does</h3>
+  <p>Before the boot code, we owe you a proper look at the <strong>stack</strong>, because the boot
+  code's whole job is to create one, and almost everything later leans on it. Worth getting right
+  once.</p>
+
+  <p>The stack is a <strong>scratch area in RAM</strong> that grows and shrinks as functions call one
+  another. It works <strong>last-in, first-out</strong> (LIFO), like a stack of plates: you add to the
+  top and remove from the top. One register — the <strong>stack pointer</strong>, <code>sp</code> —
+  always points at the current top. "Pushing" means moving <code>sp</code> to make room and writing
+  there; "popping" means reading it back and moving <code>sp</code> the other way. On RISC-V the stack
+  grows <em>downward</em> (toward lower addresses), so making room means <em>subtracting</em> from
+  <code>sp</code>.</p>
+
+  <p>Why does a function need this? Two reasons — and they're exactly what the boot code will set
+  up:</p>
+  <ul>
+    <li><strong>Local variables.</strong> A function's locals have to live somewhere; it carves a
+    little space off the top of the stack for them, and gives it back when it returns.</li>
+    <li><strong>Remembering where to return.</strong> When function A calls B, the CPU must remember
+    where to come back to. It puts that <strong>return address</strong> in a register called
+    <code>ra</code>. But if B then calls C, that would overwrite <code>ra</code> — so B first
+    <em>saves</em> its <code>ra</code> onto the stack and restores it before returning.</li>
+  </ul>
+
+  <p>Each function's slice of the stack — its saved <code>ra</code> plus its locals — is a
+  <strong>stack frame</strong>. Nested calls pile their frames on top of one another:</p>
+  <pre><code>   high addresses
+   ┌────────────────────────┐
+   │  main's frame           │
+   ├────────────────────────┤
+   │  A's frame              │   A was called by main
+   │   (saved ra, A's locals)│
+   ├────────────────────────┤
+   │  B's frame              │   B was called by A
+   │   (saved ra, B's locals)│  ◀── sp points here (the top)
+   └────────────────────────┘
+   low addresses             grows downward ↓</code></pre>
+  <p>When B returns, its frame is popped (<code>sp</code> moves back up) and A's frame is on top
+  again. This is exactly why the boot code's first real job is to point <code>sp</code> at some free
+  RAM: until <code>sp</code> is valid, a C function has nowhere to put its frame — so <em>no C can run
+  at all</em>.</p>
+
+  <div class="box note">
+    <span class="tag">The calling convention (the ABI)</span>
+    How do two functions — maybe written by different people, even different languages — agree on how
+    to pass arguments and hand back results? Through a shared contract called the <strong>calling
+    convention</strong> (part of the <strong>ABI</strong>, the application binary interface). On RISC-V
+    it says, among other things: arguments go in registers <code>a0, a1, …</code>; the return value
+    comes back in <code>a0</code>; the return address lives in <code>ra</code>. It also splits the
+    registers into two groups — <strong>caller-saved</strong> (scratch — a called function may clobber
+    them) and <strong>callee-saved</strong> (a called function must leave them as it found them). No need
+    to memorize the split yet, but this contract is what makes <code>call</code> and <code>ret</code>
+    work — and it's the heart of the context switch in Chapter 11.
+  </div>
+
+  <p>With that, two instructions in the boot code stop being mysterious: <code>call foo</code> jumps to
+  <code>foo</code> and stashes the return address in <code>ra</code>; <code>ret</code> jumps back to
+  whatever <code>ra</code> holds. That's the entire machinery of a function call.</p>
 
   <h3>A quick refresher: how to read assembly</h3>
 
@@ -1763,6 +1888,18 @@ while (dst &lt; _data_end)
   number.) Keep this in your pocket — <code>1u &lt;&lt; pin</code> simply means “select this one
   pin,” and it appears throughout the code below.</p>
 
+  <p>Shifting is one of a small family of <strong>bit operations</strong> you'll see all over the
+  driver code. Here's the whole toolkit in one place — writing <code>bit</code> for
+  <code>(1u &lt;&lt; n)</code>, "the number with just bit <code>n</code> set":</p>
+  <pre><code>  set a bit:     value | bit           turn bit n ON,  leave the rest
+  clear a bit:   value &amp; ~bit          turn bit n OFF, leave the rest
+  test a bit:    value &amp; bit           non-zero if bit n is ON
+  read a field:  (value &gt;&gt; n) &amp; mask   shift it down, then keep only the low bits</code></pre>
+  <p>(<code>|</code> is bitwise OR, <code>&amp;</code> is AND, <code>~</code> flips every bit, and
+  <code>&lt;&lt;</code>/<code>&gt;&gt;</code> shift left/right.) Almost every register poke below is one
+  of these moves — set this bit, clear that one, test whether a flag is on. Learn these four and the
+  driver code reads like English.</p>
+
   <div class="box note">
     <span class="tag">Does 32 bits mean 32 pins?</span>
     One 32-bit register can cover up to 32 pins (one bit each) — but the ESP32-C3 actually has
@@ -1905,6 +2042,19 @@ void kernel_main(void)
   <code>uint32_t</code>, meaning “an unsigned 32-bit integer” — exactly the width of an
   address, and of a register, on this chip.</p>
 
+  <div class="box note">
+    <span class="tag">What a pointer is</span>
+    A <strong>pointer</strong> is a variable that holds an <em>address</em> — a "the thing you want is
+    over there" note — rather than a value directly. Two operators go with it: <code>&amp;x</code> is
+    "the address of <code>x</code>," and <code>*p</code> is "the value stored at the address <code>p</code>
+    holds" (follow the note). A pointer also has a <em>type</em>, which says how many bytes to touch and
+    how to read them: <code>uint32_t *</code> means "points to a 32-bit value." And you can
+    <strong>cast</strong> a plain number into a pointer — <code>(uint32_t *)0x60004000</code> says
+    "treat this exact address as a place holding a 32-bit value." That last move is the whole trick of
+    MMIO: take a register's address (a number from the TRM) and turn it into a pointer we can read and
+    write.
+  </div>
+
   <p><strong>The two MMIO helpers</strong> — the heart of the file:</p>
   <pre><code>static inline void     mmio_write(uint32_t addr, uint32_t val) { *(volatile uint32_t *)addr = val; }
 static inline uint32_t mmio_read (uint32_t addr)               { return *(volatile uint32_t *)addr; }</code></pre>
@@ -1912,8 +2062,21 @@ static inline uint32_t mmio_read (uint32_t addr)               { return *(volati
   an address (an “it's over there” note). <code>(volatile uint32_t *)addr</code> means “treat
   <code>addr</code> as a pointer to a 32-bit value,” and the leading <code>*</code> means
   “the value at that address.” So <code>mmio_write</code> stores a number at a device
-  address and <code>mmio_read</code> reads one back. (<code>static inline</code> just means
-  “private to this file, and small enough to paste in directly for speed” — safe to ignore.)</p>
+  address and <code>mmio_read</code> reads one back. (The <code>static inline</code> in front is
+  covered in the box below, with the other small keywords you'll keep meeting.)</p>
+
+  <div class="box note">
+    <span class="tag">The little C keywords you'll keep seeing</span>
+    C sprinkles a few annotations on declarations; here they are in one place (you've already met
+    <code>volatile</code> — its own box is next). <strong><code>static</code></strong> means "private to
+    this file" (and, on a variable, "keep your value for the whole program's life").
+    <strong><code>const</code></strong> means "this never changes," letting the compiler catch stray
+    writes and put the data in read-only memory. <strong><code>inline</code></strong> is a speed hint —
+    "paste this function's body in at each call instead of making a real call" — ideal for tiny helpers
+    like our MMIO functions. <strong><code>__attribute__((…))</code></strong> is a GCC-specific request
+    for special treatment, e.g. <code>__attribute__((aligned(16)))</code> = "start this on a 16-byte
+    boundary" (we use it for thread stacks in Chapter 11).
+  </div>
 
   <div class="box note">
     <span class="tag">Why <code>volatile</code> matters</span>
@@ -2253,12 +2416,29 @@ static int gpio_get(uint32_t pin)
 #define UART_TXFIFO_CNT_M  0x3FFu
 #define UART_TX_FIFO_SIZE  128u   /* TX FIFO depth */</code></pre>
 
+  <h3>First: characters (and strings) are just numbers</h3>
+  <p>Our driver pushes out <em>bytes</em>, but we think in <em>text</em> — so one idea has to click
+  first. A <code>char</code> in C isn't special; it's a small integer. Text works only because everyone
+  agrees on a code that maps characters to numbers: <strong>ASCII</strong>.</p>
+  <pre><code>  '0' = 48   '9' = 57       '\n' = 10  (newline / line feed)
+  'A' = 65   'a' = 97       '\r' = 13  (carriage return)</code></pre>
+  <p>Two consequences we lean on below: to turn a digit <em>value</em> <code>d</code> (0–9) into its
+  <em>character</em>, add it to <code>'0'</code> — so <code>'0' + 7</code> is the character
+  <code>'7'</code>; and a terminal only starts a fresh line when it sees a carriage-return
+  <code>'\r'</code> before the line-feed <code>'\n'</code>, which is why <code>uart_puts</code> sends a
+  <code>'\r'</code> ahead of every <code>'\n'</code>.</p>
+  <p>And a <strong>string</strong> is just an array of those character-numbers in memory, with a
+  <code>0</code> byte on the end — the <em>null terminator</em> — marking "stop here." That's why a loop
+  like <code>for (; *s; s++)</code> walks a string: it steps a pointer (Chapter 7) forward until it lands
+  on that terminating <code>0</code>.</p>
+
   <p>The driver and the tiny <code>printf</code> live in their <strong>own file</strong>,
   <code>drivers/uart.c</code>, with a small header <code>drivers/uart.h</code> that the kernel
   includes. Keeping drivers out of the kernel's entry point keeps <code>kernel_main</code>
   small and the driver reusable — which is exactly why our project has a <code>drivers/</code>
-  directory. The header is the driver's <em>interface</em> — it declares what the driver offers to
-  the rest of the OS:</p>
+  directory. The header is the driver's <em>interface</em> — the <em>declarations</em> from Chapter 3
+  (the shape without the body), so other files can call in without seeing the code. It states what the
+  driver offers to the rest of the OS:</p>
 
   <p><strong>drivers/uart.h</strong></p>
   <pre><code>void uart_putc(char c);             /* send one byte                      */
@@ -2561,7 +2741,9 @@ clean:
     so <code>#include "esp32c3.h"</code> and <code>"uart.h"</code> are found. <code>LDFLAGS</code>
     adds our linker script with <code>-T ld/ember.ld</code> (Chapter 5).</li>
     <li><code>OBJS</code> — the object files to build, one per source: the boot code, the kernel,
-    and the UART driver. <code>PORT</code> — which serial device to flash to.</li>
+    and the UART driver. This list <em>is</em> Chapter 3's pipeline made concrete — each
+    <code>.c</code>/<code>.S</code> is compiled alone into a <code>.o</code>, then all the
+    <code>.o</code>s are linked together. <code>PORT</code> — which serial device to flash to.</li>
   </ul>
 
   <p><strong><code>all: ember.bin</code></strong> — the default target (what plain
@@ -3200,6 +3382,12 @@ void timer_on_interrupt(void)
   inside an interrupt, but read by the main loop — <code>volatile</code> tells the compiler its value
   can change "behind its back," so don't cache it.)</p>
 
+  <p>That last point is worth naming. An interrupt is effectively a <strong>second flow of
+  execution</strong> that can run between <em>any</em> two instructions of the main loop. The moment
+  two flows touch the same data — here, <code>g_ticks</code> — you have to ask what happens if one is
+  interrupted halfway through an update. It's harmless with a single counter, but it's the first
+  whisper of the <em>concurrency</em> hazards we take on directly in Chapter 13.</p>
+
   <h3>The whole path, end to end</h3>
   <pre><code>  16 MHz counter hits the alarm
         │
@@ -3618,9 +3806,12 @@ void scheduler_start(void)
   parking spot for the boot flow (more on that below). The <code>struct context</code> at the top has
   exactly the 14 fields <code>switch.S</code> stores — at the matching offsets.</p>
 
-  <p><strong><code>thread_create(entry)</code> — faking a first context.</strong> A brand-new thread
-  has never run, so there's nothing real to restore. We <em>fabricate</em> a context so the first
-  switch into it lands cleanly at the start of its function:</p>
+  <p><strong><code>thread_create(entry)</code> — faking a first context.</strong> The parameter
+  <code>entry</code> has the odd-looking type <code>void (*entry)(void)</code> — a <strong>function
+  pointer</strong>: a variable that holds <em>the address of a function</em>, so we can store it now
+  and jump to it later. A brand-new thread has never run, so there's nothing real to restore. We
+  <em>fabricate</em> a context so the first switch into it lands cleanly at the start of its
+  function:</p>
   <pre><code>t-&gt;ctx.ra = (uint32_t)entry;   /* ret will jump here */
 t-&gt;ctx.sp = top of its stack;  /* a clean, empty stack */</code></pre>
   <p>Because <code>context_switch</code> ends in <code>ret</code> (jump to <code>ra</code>), seeding
@@ -3827,6 +4018,345 @@ ABABABABABAB...</code></pre>
   they never call <code>yield()</code>.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 11 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch12">
+  <div class="kicker">Chapter 12</div>
+  <h2>Preemptive Scheduling</h2>
+
+  <p>Chapter 11's threads share the CPU politely: each runs until it <em>chooses</em> to call
+  <code>yield()</code>. That's <strong>cooperative</strong> scheduling, and it has a fatal weakness —
+  one thread that never yields (a long calculation, or just a bug with an infinite loop) keeps the CPU
+  forever, and every other thread starves. We need a way to take the CPU back from a thread
+  <em>without its cooperation</em>. That's <strong>preemptive</strong> scheduling, and we already have
+  the tool for it: the timer interrupt from Chapter 10.</p>
+
+  <p>The idea in one sentence: <strong>on every timer tick, the interrupt handler switches to the next
+  thread.</strong> The thread doesn't ask to be switched — it's interrupted mid-stride, and the CPU is
+  handed to someone else. It resumes later exactly where it was paused (the save/restore from Chapter
+  11), none the wiser.</p>
+
+  <pre><code>  cooperative (Ch 11):  A runs ──yield──▶ B runs ──yield──▶ A ...   (A must choose to stop)
+  preemptive  (now):    A runs ──tick!──▶ B runs ──tick!──▶ A ...   (the timer stops A)</code></pre>
+
+  <p>To prove it, our demo runs two threads that <strong>never call <code>yield()</code></strong> —
+  each just prints its letter in an endless loop. Under cooperative scheduling, the first one would run
+  forever and the second would never appear. Under preemption, the timer forces the turns and both
+  run.</p>
+
+  <h3>What changes</h3>
+  <p>Pleasingly little, because the pieces are already in place: the timer and trap handler (Chapter
+  10) and the context switch (Chapter 11). We connect them and fix two things that only matter once
+  switches happen <em>inside interrupts</em>:</p>
+  <pre><code>  timer tick ─▶ trap_handler ─▶ schedule() ─▶ context_switch(old, new)
+                (kernel/trap.c)  (kernel/thread.c)   (arch/riscv32/switch.S)</code></pre>
+  <ol>
+    <li><strong>The timer drives the scheduler</strong> — <code>trap_handler</code> calls a new
+    <code>schedule()</code> on each tick.</li>
+    <li><strong>The trap must save more</strong> — with preemption, several traps are paused at once,
+    so <code>trap_entry</code> now saves each thread's <code>mepc</code> and <code>mstatus</code> too.</li>
+    <li><strong>A new thread must start carefully</strong> — it has to begin with interrupts
+    <em>enabled</em>, via a small <code>mret</code> trampoline.</li>
+  </ol>
+
+  <h3>1. The timer drives the scheduler</h3>
+  <p>In Chapter 10 the timer interrupt just counted ticks. Now it also switches threads. The change to
+  <code>trap_handler</code> is one line:</p>
+  <pre><code>void trap_handler(void)
+{
+    uint32_t mcause = READ_CSR(mcause);
+
+    if (mcause &amp; 0x80000000u) {     /* interrupt */
+        timer_on_interrupt();       /* count the tick, clear the alarm */
+        schedule();                 /* NEW: preempt — hand the CPU to the next thread */
+    } else {
+        panic(mcause, READ_CSR(mepc));
+    }
+}</code></pre>
+  <p>(Add <code>#include "thread.h"</code> at the top of <code>kernel/trap.c</code> so
+  <code>schedule()</code> is declared.) And <code>schedule()</code> itself, in
+  <code>kernel/thread.c</code>, is just the round-robin pick we already had in <code>yield()</code> —
+  promoted to its own function so the interrupt can call it too:</p>
+  <pre><code>/* Switch to the next thread, round-robin. Runs with interrupts OFF — either
+   inside the timer trap (already off), or guarded by yield(). */
+void schedule(void)
+{
+    int prev = current;
+    current = (current + 1) % n_threads;
+    if (current != prev)
+        context_switch(&amp;threads[prev].ctx, &amp;threads[current].ctx);
+}</code></pre>
+  <p>That's the entire preemption mechanism: a tick interrupts the running thread, and before the trap
+  returns, we switch to another one. The trap's job used to be "handle the event and return to the same
+  place"; now it can return to a <em>different</em> thread entirely. The next two sections are what's
+  needed to make that actually safe.</p>
+
+  <h3>2. The trap must save more: several traps in flight</h3>
+  <p>Start from what Chapter 10's <code>trap_entry</code> did: on a trap, the hardware records the
+  return address in <code>mepc</code> and the old interrupt state in <code>mstatus</code>, then
+  <code>trap_entry</code> saved the general registers and, at the end, <code>mret</code> jumped back
+  using <code>mepc</code>. That worked because a trap always <em>finished</em> before the next one
+  began — there was only ever one <code>mepc</code> to worry about.</p>
+
+  <p>Preemption breaks that assumption. When the timer interrupts thread A and we switch to thread B,
+  <strong>A's trap never finished</strong> — it's frozen, mid-handler, waiting for A to be scheduled
+  again. Now B runs, and the timer interrupts <em>B</em>, giving a second, separate trap. Two traps
+  are now paused at once, and the hardware has only <em>one</em> <code>mepc</code> register. If B's
+  trap overwrites it, A's return address is gone.</p>
+
+  <pre><code>  thread A's stack              thread B's stack
+  ┌───────────────────┐         ┌───────────────────┐
+  │ A's trap frame     │         │ B's trap frame     │
+  │   regs             │         │   regs             │   each thread is frozen
+  │   mepc = A's PC    │         │   mepc = B's PC    │   inside its own trap,
+  │   mstatus (A)      │         │   mstatus (B)      │   with its own mepc/mstatus
+  └───────────────────┘         └───────────────────┘</code></pre>
+
+  <p>The fix: <code>trap_entry</code> saves <code>mepc</code> and <code>mstatus</code> onto the
+  <em>current thread's stack</em> too, alongside the registers, and restores them just before
+  <code>mret</code>. Because each thread has its own stack, each keeps its own resume address and
+  interrupt state — and the single hardware <code>mepc</code> is just scratch that every thread
+  reloads from its own frame before returning. Here is the full <code>trap_entry</code> (the vector
+  table above it is unchanged from Chapter 10):</p>
+  <p><strong>arch/riscv32/trap.S</strong> (the <code>trap_entry</code> routine)</p>
+  <pre><code>trap_entry:
+    addi sp, sp, -80         /* was 64; +16 bytes for mepc and mstatus */
+    sw   ra,  0(sp)
+    sw   t0,  4(sp)
+    sw   t1,  8(sp)
+    sw   t2, 12(sp)
+    sw   t3, 16(sp)
+    sw   t4, 20(sp)
+    sw   t5, 24(sp)
+    sw   t6, 28(sp)
+    sw   a0, 32(sp)
+    sw   a1, 36(sp)
+    sw   a2, 40(sp)
+    sw   a3, 44(sp)
+    sw   a4, 48(sp)
+    sw   a5, 52(sp)
+    sw   a6, 56(sp)
+    sw   a7, 60(sp)
+    csrr t0, mepc            /* save this thread's return address ... */
+    sw   t0, 64(sp)
+    csrr t0, mstatus         /* ... and its interrupt state          */
+    sw   t0, 68(sp)
+
+    call trap_handler        /* may switch to another thread and come back later */
+
+    lw   t0, 64(sp)          /* restore THIS thread's mepc + mstatus before mret */
+    csrw mepc, t0
+    lw   t0, 68(sp)
+    csrw mstatus, t0
+    lw   ra,  0(sp)
+    lw   t0,  4(sp)
+    lw   t1,  8(sp)
+    lw   t2, 12(sp)
+    lw   t3, 16(sp)
+    lw   t4, 20(sp)
+    lw   t5, 24(sp)
+    lw   t6, 28(sp)
+    lw   a0, 32(sp)
+    lw   a1, 36(sp)
+    lw   a2, 40(sp)
+    lw   a3, 44(sp)
+    lw   a4, 48(sp)
+    lw   a5, 52(sp)
+    lw   a6, 56(sp)
+    lw   a7, 60(sp)
+    addi sp, sp, 80
+
+    mret</code></pre>
+  <p>(<code>csrr</code> = "CSR read" copies a CSR into a register; <code>csrw</code> = "CSR write" the
+  other way — the same family we met in Chapter 6.) Notice the elegant part: between the
+  <code>call trap_handler</code> and the restore, the scheduler may switch the stack pointer to a
+  completely different thread and back. Whichever thread we end up resuming, the restore reads
+  <em>its</em> <code>mepc</code>/<code>mstatus</code> from <em>its</em> stack — so the
+  <code>mret</code> always returns to the right place with the right interrupt state.</p>
+
+  <h3>3. Starting a new thread: the <code>mret</code> trampoline</h3>
+  <p>One subtlety is left, and it's the one that bites hardest. A thread that was preempted resumes
+  through the path above — its <code>trap_entry</code> restore ends in <code>mret</code>, which
+  re-enables its interrupts (from the saved <code>mstatus</code>) and returns to where it was. But a
+  <em>brand-new</em> thread has never been preempted, so it has no saved trap frame. In Chapter 11 we
+  started new threads by seeding <code>ra = entry</code> and letting <code>context_switch</code>'s
+  <code>ret</code> jump straight in. Under preemption that has two problems:</p>
+  <ul>
+    <li><strong>Interrupts would be off.</strong> <code>context_switch</code> always runs with
+    interrupts disabled (it's called inside the timer trap, or before any thread starts). A thread
+    entered by a plain <code>ret</code> would run with interrupts still off — so the timer could never
+    preempt it, and that thread would hog the CPU forever.</li>
+    <li><strong>The interrupt would never complete.</strong> When we switch to the new thread from
+    inside a trap, that trap needs to be properly finished with an <code>mret</code>. Skipping it
+    leaves the interrupt half-handled, and on the ESP32-C3 the controller then won't deliver another
+    tick — so the very first preemption is also the last.</li>
+  </ul>
+  <p>Both are solved the same way: enter a new thread through a tiny assembly <strong>trampoline</strong>
+  that performs an <code>mret</code> — which enables interrupts <em>and</em> completes the trap — instead
+  of a plain jump. We seed the new thread's context so the first switch lands in the trampoline, with
+  the real entry stashed in a saved register (<code>s0</code>):</p>
+  <p><strong>arch/riscv32/switch.S</strong> (added after <code>context_switch</code>, which is unchanged from Chapter 11)</p>
+  <pre><code>thread_trampoline:
+    csrw  mepc, s0           /* mret target = the thread's entry (stashed in s0) */
+    li    t0, 0x1880         /* mstatus bits: MPP=M (0x1800) + MPIE=1 (0x80) */
+    csrs  mstatus, t0        /* so mret enters M-mode with interrupts enabled */
+    mret                     /* "return" into entry; also completes the trap */</code></pre>
+  <p>The <code>mret</code> reads two fields it set up: it jumps to <code>mepc</code> (the entry
+  function) and sets the interrupt-enable from <code>MPIE</code> (which we forced to 1). <code>MPP=M</code>
+  keeps us in machine mode. So a new thread "returns" into its first instruction exactly as if it were
+  resuming from a trap — which is the whole trick: <em>every</em> thread, new or old, leaves the
+  scheduler the same way, through an <code>mret</code>.</p>
+
+  <div class="box note">
+    <span class="tag">How <code>mstatus</code> remembers interrupt state</span>
+    <code>mstatus</code> is the CPU's status register, and two of its bits form a tiny one-deep stack
+    for the interrupt-enable flag: <strong>MIE</strong> (bit 3) — "are interrupts on right now?" — and
+    <strong>MPIE</strong> (bit 7) — "were they on before this trap?". When a trap is taken, the
+    hardware copies MIE into MPIE and clears MIE (so the handler runs with interrupts off); an
+    <code>mret</code> does the reverse, copying MPIE back into MIE. That's how a thread's interrupt
+    state survives a trap and is restored on return. So when the trampoline sets MPIE=1 and runs
+    <code>mret</code>, the new thread comes up with interrupts on. And the magic constant decodes
+    cleanly: <code>0x1880</code> = <code>0x1800</code> (MPP = machine mode, bits 12:11) +
+    <code>0x80</code> (MPIE, bit 7).
+  </div>
+
+  <p>And <code>thread_create</code> seeds that:</p>
+  <pre><code>t-&gt;ctx.ra = (uint32_t)thread_trampoline;  /* first switch returns into the trampoline */
+t-&gt;ctx.s0 = (uint32_t)entry;              /* which mrets into entry */
+t-&gt;ctx.sp = top;                          /* on its own fresh stack */</code></pre>
+
+  <h3>yield() still works</h3>
+  <p>Cooperative <code>yield()</code> hasn't gone away — a thread can still volunteer the CPU. But now
+  that the timer can interrupt at any moment, <code>yield()</code> must make sure a tick doesn't strike
+  <em>in the middle</em> of its own switch. So it turns interrupts off for the brief switch and back on
+  afterward — a tiny <strong>critical section</strong> (a pattern we'll lean on heavily in the next
+  chapter):</p>
+  <pre><code>void yield(void)
+{
+    CLEAR_CSR(mstatus, 1u &lt;&lt; 3);   /* interrupts off: don't be preempted mid-switch */
+    schedule();
+    SET_CSR(mstatus, 1u &lt;&lt; 3);     /* interrupts on again */
+}</code></pre>
+
+  <h3>The demo</h3>
+  <p>Two threads, neither of which yields, plus the timer set to preempt a few times a second. The full
+  <code>kernel/main.c</code>:</p>
+  <p><strong>kernel/main.c</strong></p>
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include "timer.h"
+#include "trap.h"
+#include "thread.h"
+
+/* watchdogs_disable() is unchanged from Chapter 7. */
+static void watchdogs_disable(void)
+{
+    mmio_write(RTC_WDTWPROTECT_REG, RTC_WDT_WKEY);
+    mmio_write(RTC_WDTCONFIG0_REG, 0u);
+    mmio_write(RTC_WDTWPROTECT_REG, 0u);
+    mmio_write(RTC_SWD_WPROTECT_REG, RTC_SWD_WKEY);
+    mmio_write(RTC_SWD_CONF_REG, mmio_read(RTC_SWD_CONF_REG) | RTC_SWD_AUTO_FEED_EN);
+    mmio_write(RTC_SWD_WPROTECT_REG, 0u);
+    mmio_write(TIMG0_WDTWPROTECT_REG, TIMG_WDT_WKEY);
+    mmio_write(TIMG0_WDTCONFIG0_REG, 0u);
+    mmio_write(TIMG0_WDTWPROTECT_REG, 0u);
+}
+
+static void busy_wait(volatile uint32_t loops)
+{
+    while (loops--)
+        __asm__ volatile("");
+}
+
+/* Neither thread yields. Cooperatively, thread_a would run forever; the timer
+   preempts them so both make progress. */
+static void thread_a(void)
+{
+    for (;;) { kprintf("A"); busy_wait(200000u); }
+}
+
+static void thread_b(void)
+{
+    for (;;) { kprintf("B"); busy_wait(200000u); }
+}
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+
+    uart_puts("\n\n=== Ember OS — preemptive scheduler ===\n");
+    uart_puts("neither thread yields; the timer forces the switch.\n");
+
+    trap_init();              /* install the trap vector             */
+    timer_init(4);            /* periodic timer: preempt 4x a second  */
+
+    thread_create(thread_a);
+    thread_create(thread_b);
+    scheduler_start();        /* runs thread_a; the timer takes over from there */
+
+    for (;;) { }              /* unreachable */
+}</code></pre>
+  <p>Notice what's <em>missing</em>: there's no global "enable interrupts" call. We deliberately leave
+  interrupts off through setup and the first switch; each thread turns them on for itself when it starts,
+  via the trampoline's <code>mret</code>. That way a tick can never fire before a thread is ready to be
+  preempted. (No new files this chapter, so the Makefile is unchanged.)</p>
+
+  <h3>What you should see</h3>
+  <p>Build, flash, and open the serial monitor at 115200 baud. After the banner, the two threads
+  alternate in steady blocks — each block is one time slice:</p>
+  <pre><code>=== Ember OS — preemptive scheduler ===
+neither thread yields; the timer forces the switch.
+AAAAABBBBBAAAAABBBBBAAAAABBBBBAAAAABBBBB...</code></pre>
+  <p>That steady blocking is the proof: each thread runs flat-out until the timer cuts it off mid-loop
+  and hands the CPU to the other — no <code>yield()</code> anywhere. (The very first block may be
+  <code>A</code> or <code>B</code>, depending on exactly when the first tick lands relative to thread
+  A's first print; after that it's regular.) Raise <code>timer_init</code>'s rate and the blocks get
+  shorter; lower it and they get longer.</p>
+  <table>
+    <tr><th>Symptom</th><th>Likely cause</th></tr>
+    <tr><td>Only one letter ever prints (e.g. all <code>B</code>)</td><td>The interrupt isn't being completed — new threads must enter through the <code>mret</code> trampoline, not a plain jump. (This was the first bug we hit building it.)</td></tr>
+    <tr><td>Crash / panic right after the first switch</td><td><code>trap_entry</code> isn't saving and restoring <code>mepc</code>/<code>mstatus</code>, so a resumed thread returns to the wrong address.</td></tr>
+    <tr><td>One thread runs and never switches</td><td><code>schedule()</code> isn't being called from <code>trap_handler</code>, or the timer interrupt never fires (re-check the four gates from Chapter 10).</td></tr>
+  </table>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux is preemptive the same way: a periodic timer interrupt (the "scheduler tick") runs, and when a
+    task has used up its time slice the kernel switches to another — your program never asked to be moved
+    off the CPU. The machinery is far larger (a tick is also where it updates time, accounting, and
+    timers), and the policy is sophisticated — its scheduler weighs priority and fairness to pick the
+    next task, rather than our plain round-robin. But the core move is identical: a timer interrupt, then
+    a context switch to someone else.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 12 — Takeaways</h3>
+  <ul>
+    <li><strong>Cooperative</strong> scheduling depends on threads calling <code>yield()</code>; one
+    greedy thread starves the rest. <strong>Preemptive</strong> scheduling takes the CPU back with the
+    timer interrupt.</li>
+    <li>The mechanism is one line: on each tick, <code>trap_handler</code> calls
+    <code>schedule()</code>, which context-switches to the next thread.</li>
+    <li>Because switches now happen <em>inside</em> interrupts, several traps are paused at once — so
+    <code>trap_entry</code> must save each thread's <code>mepc</code> and <code>mstatus</code> on its own
+    stack, not just its registers.</li>
+    <li>A new thread starts through an <code>mret</code> <strong>trampoline</strong>, which enables its
+    interrupts <em>and</em> completes the triggering interrupt — so every thread leaves the scheduler the
+    same way.</li>
+    <li>Interrupts stay off during setup and the switch itself; each thread enables them for itself when
+    it first runs.</li>
+    <li><code>yield()</code> now guards its switch with a tiny <strong>critical section</strong> — a
+    taste of the next chapter.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 13: <strong>Synchronization</strong>, where threads that share data
+  need to take turns safely. We'll build critical sections, a mutex, and a way for threads to wait for
+  one another — the tools that keep preemption from corrupting shared state.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 12 of 15 · a living book, written as we build.</p>
 </section>
 
 </div>
