@@ -90,6 +90,8 @@
     <li><a class="done" href="#ch10">Interrupts &amp; Exceptions</a></li>
     <li><a class="done" href="#ch11">Threads &amp; the Context Switch</a></li>
     <li><a class="done" href="#ch12">Preemptive Scheduling</a></li>
+    <li><a class="done" href="#ch13">Synchronization</a></li>
+    <li><a class="done" href="#ch14">A Memory Allocator</a></li>
     <li><a class="soon">Threads &amp; the Context Switch</a></li>
     <li><a class="soon">Scheduling</a></li>
     <li><a class="soon">Synchronization</a></li>
@@ -4357,6 +4359,676 @@ AAAAABBBBBAAAAABBBBBAAAAABBBBBAAAAABBBBB...</code></pre>
   one another — the tools that keep preemption from corrupting shared state.</p>
 
   <p class="foot">Learning OS with ESP32 · Chapter 12 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch13">
+  <div class="kicker">Chapter 13</div>
+  <h2>Synchronization</h2>
+
+  <p>Preemption (Chapter 12) is powerful and a little dangerous: the timer can switch threads between
+  <em>any</em> two instructions. That's fine while threads keep to themselves — but the moment two of
+  them touch the <strong>same data</strong>, one can be interrupted halfway through a change and the
+  other will see a half-finished mess. This chapter builds the tools that make sharing safe:
+  <strong>critical sections</strong>, a <strong>semaphore</strong>, a <strong>mutex</strong>, and a
+  <strong>message queue</strong> for handing data from one thread to another.</p>
+
+  <p>We've felt this coming. Chapter 10 noted that a timer interrupt is really a second flow that can
+  run at any moment, and Chapter 12's <code>yield()</code> had to briefly turn interrupts off to switch
+  safely. Now we face the problem directly.</p>
+
+  <h3>The problem: a race condition</h3>
+  <p>Start with something that looks completely safe — two threads each doing <code>count++</code> on a
+  shared variable. Surely that just adds up? The catch is that <code>count++</code> is not one action.
+  The CPU can't add to memory directly (Chapter 2); it does three steps:</p>
+  <pre><code>  count++   is really:
+     1. load  count into a register     (reg = count)
+     2. add 1 to the register           (reg = reg + 1)
+     3. store the register back          (count = reg)</code></pre>
+  <p>Now let the timer preempt one thread in the middle of those three steps:</p>
+  <pre><code>  count starts at 5.  Thread A and Thread B each run count++.
+
+  A: load  count  -> reg = 5
+  A: add 1        -> reg = 6
+        ---- timer preempts A, switches to B ----
+  B: load  count  -> reg = 5      (still 5 — A hasn't stored yet!)
+  B: add 1        -> reg = 6
+  B: store        -> count = 6
+        ---- back to A ----
+  A: store        -> count = 6    (should be 7!)
+
+  Two increments happened, but count went 5 -> 6. One was lost.</code></pre>
+  <p>This is a <strong>race condition</strong>: the result depends on the exact timing of the switch.
+  It's invisible in the source, rare, and maddening to debug — the essence of concurrency bugs. The fix
+  is to make those three steps <strong>atomic</strong> — indivisible, so nothing can run in the middle.
+  Every tool in this chapter is a different way to get atomicity.</p>
+
+  <h3>The simplest fix: a critical section</h3>
+  <p>On a single core, there's a blunt but effective way to make a short sequence atomic: <strong>turn
+  interrupts off</strong> for its duration. With interrupts off, the timer can't fire, so no preemption,
+  so no other thread can run in the middle. That protected span is a <strong>critical section</strong>.
+  We wrap it in two helpers:</p>
+  <p><strong>kernel/sync.c</strong></p>
+  <pre><code>#include "sync.h"
+#include "thread.h"
+#include "riscv.h"
+
+#define MIE (1u &lt;&lt; 3)   /* mstatus.MIE — the global interrupt-enable bit */
+
+uint32_t irq_save(void)
+{
+    uint32_t prev = READ_CSR(mstatus) &amp; MIE;   /* were interrupts on? */
+    CLEAR_CSR(mstatus, MIE);                    /* turn them off */
+    return prev;
+}
+
+void irq_restore(uint32_t f)
+{
+    if (f)
+        SET_CSR(mstatus, MIE);                  /* re-enable only if they were on */
+}</code></pre>
+  <p>We <em>save and restore</em> the previous state rather than blindly turning interrupts back on, so
+  these can nest: an inner critical section won't switch interrupts on while an outer one still wants
+  them off. The one rule: <strong>keep a critical section short.</strong> While interrupts are off,
+  <em>nothing</em> else runs — not other threads, not even the clock — so a long one hurts the whole
+  system's responsiveness.</p>
+
+  <div class="box analogy">
+    <span class="tag">Analogy</span>
+    A critical section is grabbing the room's only key while you rearrange the furniture: no one can
+    walk in and trip over a half-moved couch. But you must hand the key back quickly — while you hold
+    it, everyone else is stuck at the door.
+  </div>
+
+  <h3>When you must wait: the semaphore</h3>
+  <p>Turning interrupts off works for a handful of instructions. But often a thread must wait for
+  something only <em>another</em> thread can provide — "wait until there's an item in the queue."
+  Spinning with interrupts off would freeze the whole system (the provider could never run). We need a
+  way to <strong>wait that lets other threads run</strong>. That's a <strong>semaphore</strong>.</p>
+
+  <p>A semaphore is just a counter with two operations:</p>
+  <ul>
+    <li><strong>wait</strong> (historically "P"): if the count is above 0, take one (<code>count--</code>)
+    and continue; if it's 0, <strong>block</strong> — go to sleep until someone posts.</li>
+    <li><strong>post</strong> (historically "V"): add one (<code>count++</code>) and <strong>wake</strong>
+    a sleeping waiter, if any.</li>
+  </ul>
+  <p>The count means "how many of this resource are available." Blocking is the new capability: a
+  sleeping thread uses <em>no</em> CPU, and the scheduler simply skips it until it's woken. To support
+  that, the scheduler grows a notion of thread <strong>state</strong>.</p>
+
+  <h4>Teaching the scheduler to block and wake</h4>
+  <p>Each thread is now either <strong>READY</strong> (runnable) or <strong>BLOCKED</strong> (asleep,
+  waiting on something). We remember <em>what</em> it's waiting on so we can wake the right one:</p>
+  <p><strong>kernel/thread.c</strong> (the additions)</p>
+  <pre><code>enum { READY, BLOCKED };
+
+struct thread {
+    struct context ctx;
+    int   state;        /* READY or BLOCKED */
+    void *blocked_on;   /* what we're waiting on (a sem, say) */
+};
+
+/* schedule() now skips BLOCKED threads and only runs READY ones: */
+void schedule(void)
+{
+    int prev = current;
+    for (;;) {
+        int n = prev;
+        for (int i = 0; i &lt; n_threads; i++) {
+            n = (n + 1) % n_threads;
+            if (threads[n].state == READY) {
+                if (n != prev) {
+                    current = n;
+                    context_switch(&amp;threads[prev].ctx, &amp;threads[current].ctx);
+                }
+                return;
+            }
+        }
+        __asm__ volatile("wfi");   /* nobody runnable: doze until an interrupt */
+    }
+}
+
+/* put the current thread to sleep on a channel, and switch away */
+void thread_block(void *chan)
+{
+    threads[current].blocked_on = chan;
+    threads[current].state = BLOCKED;
+    schedule();
+}
+
+/* make one thread that's blocked on `chan` runnable again */
+void thread_wake_one(void *chan)
+{
+    for (int i = 0; i &lt; n_threads; i++) {
+        if (threads[i].state == BLOCKED &amp;&amp; threads[i].blocked_on == chan) {
+            threads[i].state = READY;
+            threads[i].blocked_on = 0;
+            return;
+        }
+    }
+}</code></pre>
+  <p>(<code>thread_create</code> now also sets a new thread's <code>state = READY</code>.) With that,
+  the semaphore itself is short:</p>
+  <p><strong>kernel/sync.c</strong> (continued)</p>
+  <pre><code>void sem_wait(struct sem *s)
+{
+    uint32_t f = irq_save();
+    while (s-&gt;count == 0)
+        thread_block(s);      /* sleep until sem_post(s) wakes us, then re-check */
+    s-&gt;count--;
+    irq_restore(f);
+}
+
+void sem_post(struct sem *s)
+{
+    uint32_t f = irq_save();
+    s-&gt;count++;
+    thread_wake_one(s);       /* a waiter, if any, becomes runnable */
+    irq_restore(f);
+}</code></pre>
+
+  <h4>The subtle part: no lost wakeups</h4>
+  <p>Here's the trap that sinks naive attempts. <code>sem_wait</code> must do two things — <em>see</em>
+  that the count is 0, and <em>go to sleep</em> — and nothing may happen between them. Picture the gap
+  without protection: a thread checks "count is 0," and right then, before it sleeps, another thread
+  runs <code>sem_post</code> (count becomes 1, wakes… no one, because we haven't slept yet). Our thread
+  then sleeps — forever, waiting for a wakeup that already came and went. That's a <strong>lost
+  wakeup</strong>.</p>
+  <p>We prevent it by doing the check-and-sleep inside a critical section: <code>sem_wait</code> calls
+  <code>irq_save()</code> first, so no <code>sem_post</code> can slip into the gap. And the elegant
+  part that makes it actually work: <em>a thread that falls asleep inside a critical section must wake
+  up still inside it.</em> That holds because <code>schedule()</code> is <strong>always</strong>
+  entered with interrupts off — from the timer trap, or from a critical section like this one — so
+  switching threads never quietly turns interrupts back on. The <code>while</code> loop (not an
+  <code>if</code>) is the finishing touch: on waking we re-check, in case another thread grabbed the
+  count first.</p>
+
+  <div class="box note">
+    <span class="tag">In one line</span>
+    Check-and-sleep must be atomic, or a wakeup can be lost — so <code>sem_wait</code> does it with
+    interrupts off, and stays "off" across the sleep because the scheduler is always entered with
+    interrupts off.
+  </div>
+
+  <h3>A mutex is a semaphore that starts at 1</h3>
+  <p>A <strong>mutex</strong> ("mutual exclusion" lock) protects a critical section that's too long to
+  hold interrupts off for — like updating a shared data structure. It's simply a semaphore initialized
+  to <strong>1</strong>: think of it as a single permit. <code>lock</code> takes the permit (others
+  wait); <code>unlock</code> hands it back. Only one thread holds it at a time.</p>
+  <pre><code>void mutex_init(struct mutex *m)   { sem_init(&amp;m-&gt;s, 1); }
+void mutex_lock(struct mutex *m)   { sem_wait(&amp;m-&gt;s); }
+void mutex_unlock(struct mutex *m) { sem_post(&amp;m-&gt;s); }</code></pre>
+  <p>The difference from a raw critical section: a mutex makes <em>waiters sleep</em> instead of
+  freezing the whole chip, so it's the right tool when the protected work isn't tiny.</p>
+
+  <h3>Putting it together: a message queue</h3>
+  <p>The real goal is usually to <em>pass data</em> between threads safely — one produces, another
+  consumes. The classic structure is a <strong>bounded buffer</strong>: a fixed-size ring buffer, plus
+  two semaphores that count its fullness from both ends, plus a mutex guarding the buffer itself.</p>
+  <ul>
+    <li><code>items</code> — how many filled slots there are (starts at 0). A consumer
+    <code>sem_wait</code>s on it, so it <em>blocks when the queue is empty</em>.</li>
+    <li><code>space</code> — how many empty slots there are (starts at <code>QUEUE_CAP</code>). A
+    producer <code>sem_wait</code>s on it, so it <em>blocks when the queue is full</em>.</li>
+    <li><code>lock</code> — a mutex so the two threads never scribble on the buffer indices at once.</li>
+  </ul>
+  <p><strong>kernel/sync.h</strong> — the interface</p>
+  <pre><code>struct sem { volatile int count; };
+void sem_init(struct sem *s, int initial);
+void sem_wait(struct sem *s);
+void sem_post(struct sem *s);
+
+struct mutex { struct sem s; };
+void mutex_init(struct mutex *m);
+void mutex_lock(struct mutex *m);
+void mutex_unlock(struct mutex *m);
+
+#define QUEUE_CAP 8
+struct queue {
+    uint32_t     buf[QUEUE_CAP];
+    int          head, tail;
+    struct sem   items;   /* filled slots */
+    struct sem   space;   /* empty slots  */
+    struct mutex lock;
+};
+void     queue_init(struct queue *q);
+void     queue_send(struct queue *q, uint32_t v);
+uint32_t queue_recv(struct queue *q);</code></pre>
+  <p><strong>kernel/sync.c</strong> (continued)</p>
+  <pre><code>void queue_init(struct queue *q)
+{
+    q-&gt;head = q-&gt;tail = 0;
+    sem_init(&amp;q-&gt;items, 0);           /* starts empty: 0 filled slots     */
+    sem_init(&amp;q-&gt;space, QUEUE_CAP);   /* starts with QUEUE_CAP free slots */
+    mutex_init(&amp;q-&gt;lock);
+}
+
+void queue_send(struct queue *q, uint32_t v)
+{
+    sem_wait(&amp;q-&gt;space);              /* wait for an empty slot */
+    mutex_lock(&amp;q-&gt;lock);
+    q-&gt;buf[q-&gt;tail] = v;
+    q-&gt;tail = (q-&gt;tail + 1) % QUEUE_CAP;
+    mutex_unlock(&amp;q-&gt;lock);
+    sem_post(&amp;q-&gt;items);              /* announce a filled slot */
+}
+
+uint32_t queue_recv(struct queue *q)
+{
+    sem_wait(&amp;q-&gt;items);              /* wait for a filled slot */
+    mutex_lock(&amp;q-&gt;lock);
+    uint32_t v = q-&gt;buf[q-&gt;head];
+    q-&gt;head = (q-&gt;head + 1) % QUEUE_CAP;
+    mutex_unlock(&amp;q-&gt;lock);
+    sem_post(&amp;q-&gt;space);              /* announce an empty slot */
+    return v;
+}</code></pre>
+  <p>Notice the mutex is only ever held for the tiny enqueue/dequeue — never across a
+  <code>sem_wait</code>. Holding a lock while blocking on another is a classic route to deadlock, so we
+  wait for a slot <em>first</em>, then briefly take the lock.</p>
+
+  <h3>The demo</h3>
+  <p>A producer makes numbers 0, 1, 2, … at a steady pace; a consumer takes them as fast as they
+  arrive. Because neither can outrun the queue, the semaphores make each side wait for the other:</p>
+  <p><strong>kernel/main.c</strong> (<code>watchdogs_disable()</code> and <code>busy_wait()</code> are unchanged from earlier chapters)</p>
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include "timer.h"
+#include "trap.h"
+#include "thread.h"
+#include "sync.h"
+
+static struct queue q;
+
+static void producer(void)
+{
+    uint32_t n = 0;
+    for (;;) {
+        queue_send(&amp;q, n);              /* blocks if the queue is full */
+        kprintf("produced %u\n", n);
+        n++;
+        busy_wait(1500000u);
+    }
+}
+
+static void consumer(void)
+{
+    for (;;) {
+        uint32_t v = queue_recv(&amp;q);    /* blocks while the queue is empty */
+        kprintf("            consumed %u\n", v);
+    }
+}
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+
+    uart_puts("\n\n=== Ember OS — synchronization ===\n");
+    uart_puts("producer/consumer over a blocking queue.\n");
+
+    trap_init();
+    timer_init(100);        /* preempt often so blocked/ready threads swap promptly */
+    queue_init(&amp;q);
+
+    thread_create(producer);
+    thread_create(consumer);
+    scheduler_start();      /* never returns */
+
+    for (;;) { }
+}</code></pre>
+  <p>One new file joins the build — the synchronization code. Add it to the <code>OBJS</code> line:</p>
+  <pre><code>OBJS = arch/riscv32/boot.o arch/riscv32/trap.o arch/riscv32/switch.o \
+       kernel/main.o kernel/trap.o kernel/thread.o kernel/sync.o \
+       drivers/uart.o drivers/timer.o</code></pre>
+
+  <h3>What you should see</h3>
+  <p>Build, flash, and open the serial monitor at 115200 baud. The two threads hand numbers back and
+  forth, strictly in order:</p>
+  <pre><code>=== Ember OS — synchronization ===
+producer/consumer over a blocking queue.
+produced 0
+            consumed 0
+produced 1
+            consumed 1
+produced 2
+            consumed 2
+...</code></pre>
+  <p>That clean <code>produced N</code> → <code>consumed N</code> pattern, forever and in order, is the
+  proof: the consumer <em>blocks</em> on the empty queue and wakes exactly when an item arrives, every
+  value crosses exactly once, and nothing is lost, duplicated, or reordered — two preemptible threads
+  sharing data safely.</p>
+  <table>
+    <tr><th>Symptom</th><th>Likely cause</th></tr>
+    <tr><td>Consumed numbers skip, repeat, or arrive out of order</td><td>The buffer isn't protected — check the mutex around the enqueue/dequeue, and that <code>sem_wait/post</code> run with interrupts off.</td></tr>
+    <tr><td>Consumer prints nothing / the board hangs</td><td>Blocking is broken — check <code>schedule()</code> skips <code>BLOCKED</code> threads, and that <code>sem_wait</code> does its check-and-sleep inside <code>irq_save()</code> (a lost wakeup).</td></tr>
+    <tr><td>Both threads stop together (deadlock)</td><td>A lock is being held across a blocking wait — wait for the slot first, then take the mutex.</td></tr>
+  </table>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Linux offers the very same primitives — mutexes, semaphores, and condition variables — plus a
+    fast user-space path called a <em>futex</em> that only drops into the kernel to actually sleep. The
+    "check the condition in a <code>while</code> loop, not an <code>if</code>" rule we used in
+    <code>sem_wait</code> is universal advice there too, because wakeups can be spurious. And the
+    lost-wakeup problem is exactly why a condition variable's "wait" atomically releases a lock and
+    sleeps in one step — the same care we took with interrupts off. Same ideas, industrial scale.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 13 — Takeaways</h3>
+  <ul>
+    <li>With preemption, two threads touching shared data can hit a <strong>race condition</strong> —
+    an operation like <code>count++</code> is several steps, and a switch in the middle corrupts it.</li>
+    <li>The cure is <strong>atomicity</strong>. The bluntest form is a <strong>critical section</strong>:
+    turn interrupts off (so nothing preempts) for a <em>short</em> span.</li>
+    <li>A <strong>semaphore</strong> is a counter you can <code>wait</code> on (blocking when it's 0)
+    and <code>post</code> to (waking a waiter) — waiting that sleeps instead of spinning.</li>
+    <li>Blocking needs the scheduler to know each thread's <strong>state</strong> (READY/BLOCKED) and to
+    skip sleeping threads.</li>
+    <li>Check-and-sleep must be atomic or a <strong>wakeup can be lost</strong>; it works because
+    <code>schedule()</code> is always entered with interrupts off.</li>
+    <li>A <strong>mutex</strong> is a semaphore starting at 1 (one permit); a <strong>message queue</strong>
+    is a ring buffer with two semaphores (full/empty) and a mutex — the producer/consumer pattern.</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 14: <strong>A Memory Allocator</strong>, where we build our own
+  <code>malloc</code>/<code>free</code> — first a dead-simple bump allocator, then a free-list that can
+  actually reclaim memory — so the kernel can hand out storage on demand.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 13 of 15 · a living book, written as we build.</p>
+</section>
+
+<hr>
+
+<section id="ch14">
+  <div class="kicker">Chapter 14</div>
+  <h2>A Memory Allocator</h2>
+
+  <p>Every byte of memory so far has had a fixed home. The linker script (Chapter 5) placed our code
+  and data; each thread has a fixed-size stack; the message queue is a fixed array. That's deliberate —
+  <strong>static</strong> allocation is simple and predictable. But sometimes a program can't know until
+  it's <em>running</em> how much memory it needs, or for how long. For that we hand out memory on demand
+  and take it back when done: <code>malloc</code> and <code>free</code>. In this chapter we build our
+  own.</p>
+
+  <h3>Static vs. dynamic memory</h3>
+  <p>There are two ways to get memory, and they trade off against each other:</p>
+  <table>
+    <tr><th></th><th>Static</th><th>Dynamic (a heap)</th></tr>
+    <tr><td>Decided</td><td>at build time (a global array, a fixed pool)</td><td>at run time (ask for any size, any moment)</td></tr>
+    <tr><td>Upside</td><td>simple, predictable, can't fragment</td><td>flexible — use only what you need, when you need it</td></tr>
+    <tr><td>Downside</td><td>rigid — you must size for the worst case up front</td><td>needs bookkeeping; can <strong>fragment</strong>; timing is less predictable</td></tr>
+  </table>
+  <p>Safety-critical embedded systems often avoid dynamic allocation for exactly those downsides — an
+  allocation that fails or takes an unpredictable amount of time mid-flight is dangerous. But it's a
+  fundamental tool worth understanding, and a small, bounded heap is genuinely useful. Our compromise:
+  the heap itself is <em>one fixed array</em> — so even our "dynamic" memory has a static, bounded home.
+  We just manage the space inside it cleverly.</p>
+
+  <h3>The simplest allocator: a bump pointer</h3>
+  <p>Start with the simplest allocator imaginable. Keep one pointer to the next unused byte; to
+  allocate, hand it out and move it forward:</p>
+  <pre><code>  heap:  [ used | used | free free free free free … ]
+                         ^ next_free (the "bump pointer")
+
+  alloc(n):  return &amp;heap[next_free];  then  next_free += n;</code></pre>
+  <pre><code>static uint8_t heap[HEAP_SIZE];
+static size_t  next_free;         /* offset of the next unused byte */
+
+void *bump_alloc(size_t n)
+{
+    if (next_free + n &gt; HEAP_SIZE) return NULL;   /* out of room */
+    void *p = &amp;heap[next_free];
+    next_free += n;
+    return p;
+}</code></pre>
+  <p>This is real and genuinely useful — it's tiny and fast, and perfect for things that live for the
+  whole run. But it has one fatal limitation: <strong>there's no way to <code>free</code>.</strong> The
+  bump pointer only ever moves forward, so once you allocate a block, that space is gone until reboot.
+  Great for permanent allocations; useless when memory churns. To reuse memory, the allocator has to
+  track <em>individual blocks</em> — which is where the real work begins.</p>
+
+  <h3>Tracking blocks: headers and a free list</h3>
+  <p>To free and reuse a block later, the allocator must remember two things about it: how big it is,
+  and whether it's in use. We store that in a small <strong>header</strong> tucked in front of every
+  block — invisible to the caller, who only ever sees the payload after it:</p>
+  <pre><code>  one block:  [ header ][ ……… payload ……… ]
+               size,next   malloc returns a pointer to here ─┘</code></pre>
+  <p>Free blocks are threaded onto a <strong>free list</strong> — a linked list running through the
+  <code>next</code> field of each free block's header. A block that's in use is simply <em>off</em> the
+  list; its header still records its size, so <code>free</code> can find it again. In code, the header
+  is:</p>
+  <p><strong>kernel/heap.c</strong></p>
+  <pre><code>#include "heap.h"
+#include "sync.h"
+#include &lt;stdint.h&gt;
+
+#define HEAP_SIZE 4096u
+
+typedef struct block {
+    size_t        size;   /* payload bytes in this block (not counting the header) */
+    struct block *next;   /* next block in the free list */
+} block_t;
+
+#define HDR sizeof(block_t)
+
+static uint8_t  heap[HEAP_SIZE] __attribute__((aligned(16)));
+static block_t *free_list;
+
+void heap_init(void)
+{
+    free_list = (block_t *)heap;
+    free_list-&gt;size = HEAP_SIZE - HDR;    /* start as ONE big free block */
+    free_list-&gt;next = NULL;
+}</code></pre>
+  <p>So the heap begins life as a single free block covering the whole array:</p>
+  <pre><code>  after heap_init():
+  free_list ─▶ [ header | one big free block, the whole heap ]</code></pre>
+
+  <h3><code>malloc</code>: find a block, split if roomy</h3>
+  <p>To allocate, we walk the free list for the first block big enough (<strong>first-fit</strong>). If
+  that block is much larger than we need, we <strong>split</strong> it: carve the front off for this
+  request and leave the remainder as a smaller free block. If it's only just big enough, we take the
+  whole thing.</p>
+  <pre><code>  malloc(64) on a 200-byte free block:
+
+  before:  [ free: 200 ]
+  after:   [ used: 64 ][ free: 200 − 64 − HDR ]   ← split: the leftover stays free</code></pre>
+  <p><strong>kernel/heap.c</strong> (continued)</p>
+  <pre><code>void *malloc(size_t n)
+{
+    n = (n + 15u) &amp; ~(size_t)15u;                    /* round up to keep alignment */
+    uint32_t f = irq_save();
+
+    block_t *prev = NULL, *b = free_list;
+    while (b) {
+        if (b-&gt;size &gt;= n) {                          /* first block that fits */
+            if (b-&gt;size &gt;= n + HDR + 16u) {          /* room to split off a remainder */
+                block_t *rest = (block_t *)((uint8_t *)b + HDR + n);
+                rest-&gt;size = b-&gt;size - n - HDR;
+                rest-&gt;next = b-&gt;next;
+                b-&gt;size = n;
+                if (prev) prev-&gt;next = rest; else free_list = rest;
+            } else {                                  /* take the whole block */
+                if (prev) prev-&gt;next = b-&gt;next; else free_list = b-&gt;next;
+            }
+            irq_restore(f);
+            return (uint8_t *)b + HDR;               /* hand back the payload */
+        }
+        prev = b;
+        b = b-&gt;next;
+    }
+
+    irq_restore(f);
+    return NULL;                                       /* nothing big enough */
+}</code></pre>
+  <p>The address we return is <code>(uint8_t *)b + HDR</code> — just past the header. (Ignore the
+  <code>irq_save</code>/<code>irq_restore</code> pair for a moment; we'll come back to why they're
+  there.)</p>
+
+  <h3><code>free</code>: give it back, and coalesce</h3>
+  <p><code>free</code> does the reverse. From the payload pointer it steps back to the header, puts the
+  block on the free list, and — this is the important part — <strong>merges it with any physically
+  adjacent free blocks</strong>. That merging is called <strong>coalescing</strong>, and without it the
+  heap slowly rots: free enough blocks and you're left with a scatter of little free fragments that
+  can't satisfy a big request even though the <em>total</em> free space is plenty.</p>
+  <pre><code>  freeing B, which sits between free neighbours A and C:
+
+  before:  [ free A ][ free B ][ free C ]     three separate free blocks
+  after:   [ free A + B + C ]                 one big block again</code></pre>
+  <p>We keep the free list sorted by address, which makes the neighbours easy to check: the block just
+  before <code>b</code> in the list, and the one just after, are its potential physical neighbours.</p>
+  <p><strong>kernel/heap.c</strong> (continued)</p>
+  <pre><code>void free(void *p)
+{
+    if (!p) return;
+    block_t *b = (block_t *)((uint8_t *)p - HDR);    /* step back to the header */
+    uint32_t f = irq_save();
+
+    /* insert b into the free list, keeping it sorted by address */
+    block_t *prev = NULL, *c = free_list;
+    while (c &amp;&amp; c &lt; b) { prev = c; c = c-&gt;next; }
+    b-&gt;next = c;
+    if (prev) prev-&gt;next = b; else free_list = b;
+
+    /* merge with the NEXT block if it sits right after b */
+    if (b-&gt;next &amp;&amp; (uint8_t *)b + HDR + b-&gt;size == (uint8_t *)b-&gt;next) {
+        b-&gt;size += HDR + b-&gt;next-&gt;size;
+        b-&gt;next  = b-&gt;next-&gt;next;
+    }
+    /* merge with the PREVIOUS block if b sits right after it */
+    if (prev &amp;&amp; (uint8_t *)prev + HDR + prev-&gt;size == (uint8_t *)b) {
+        prev-&gt;size += HDR + b-&gt;size;
+        prev-&gt;next  = b-&gt;next;
+    }
+
+    irq_restore(f);
+}</code></pre>
+  <p>The adjacency test is pure arithmetic: two free blocks are physically neighbours when the end of
+  one (<code>address + HDR + size</code>) lands exactly on the start of the next. When that's true, we
+  swallow the neighbour by adding its whole extent (its header <em>and</em> payload) into ours and
+  unlinking it.</p>
+
+  <div class="box note">
+    <span class="tag">Fragmentation</span>
+    Free memory getting chopped into unusable scraps is <strong>fragmentation</strong>. Coalescing
+    fixes the easy case — pieces that happen to be next to each other. But free blocks separated by
+    still-in-use ones can't be merged, so a long-running heap can end up with plenty of total free space
+    and still fail a large request. That unpredictability is the deep reason careful embedded systems
+    lean on static allocation, or on pools of fixed-size blocks (which can't fragment at all).
+  </div>
+
+  <h3>Why the critical section</h3>
+  <p>Now those <code>irq_save</code>/<code>irq_restore</code> calls. The free list is <strong>shared
+  state</strong>: if two threads call <code>malloc</code> at the same moment — or a thread is preempted
+  mid-<code>malloc</code> and another runs <code>free</code> — they'd corrupt the list, exactly the race
+  condition from Chapter 13. So each operation does its pointer surgery inside a critical section
+  (interrupts off). The work is short, so holding interrupts off briefly is the right tool here. The
+  interface is small:</p>
+  <p><strong>kernel/heap.h</strong></p>
+  <pre><code>void  heap_init(void);          /* set up the heap as one big free block */
+void *malloc(size_t n);         /* hand out n bytes (or NULL if none left) */
+void  free(void *p);            /* give a block back, coalescing neighbours */</code></pre>
+
+  <h3>The demo</h3>
+  <p>A small self-checking test: allocate three blocks, free the middle and show the space gets reused,
+  then free everything and show it coalesces back into one big block.</p>
+  <p><strong>kernel/main.c</strong> (<code>watchdogs_disable()</code> is unchanged from Chapter 7)</p>
+  <pre><code>#include "esp32c3.h"
+#include "uart.h"
+#include "heap.h"
+
+void kernel_main(void)
+{
+    watchdogs_disable();
+
+    uart_puts("\n\n=== Ember OS — heap allocator ===\n");
+    heap_init();
+
+    char *a = malloc(64);
+    char *b = malloc(64);
+    char *c = malloc(64);
+    kprintf("a=%x  b=%x  c=%x  (three distinct blocks)\n",
+            (uint32_t)a, (uint32_t)b, (uint32_t)c);
+
+    free(b);
+    char *d = malloc(64);
+    kprintf("free(b), malloc -> d=%x  %s\n", (uint32_t)d,
+            d == b ? "(reused b's block!)" : "(new block)");
+
+    free(a); free(c); free(d);
+    char *big = malloc(1000);
+    kprintf("free all, malloc(1000)=%x  %s\n", (uint32_t)big,
+            big == a ? "(coalesced back to the start!)" : "(elsewhere)");
+
+    uart_puts("done.\n");
+    for (;;)
+        __asm__ volatile("wfi");
+}</code></pre>
+  <p>One new file joins the build — add it to the <code>OBJS</code> line:</p>
+  <pre><code>OBJS = arch/riscv32/boot.o arch/riscv32/trap.o arch/riscv32/switch.o \
+       kernel/main.o kernel/trap.o kernel/thread.o kernel/sync.o kernel/heap.o \
+       drivers/uart.o drivers/timer.o</code></pre>
+
+  <h3>What you should see</h3>
+  <p>Build, flash, and open the serial monitor at 115200 baud. The exact addresses will differ on your
+  board, but the <em>relationships</em> are the proof:</p>
+  <pre><code>=== Ember OS — heap allocator ===
+a=3fca0108  b=3fca0150  c=3fca0198  (three distinct blocks)
+free(b), malloc -> d=3fca0150  (reused b's block!)
+free all, malloc(1000)=3fca0108  (coalesced back to the start!)
+done.</code></pre>
+  <p><code>a</code>, <code>b</code>, <code>c</code> are 0x48 (72 = 64 payload + 8 header) apart — the
+  block layout, made visible. After <code>free(b)</code>, the next <code>malloc</code> hands back
+  <em>b's exact address</em> — the free list and first-fit reuse the hole. And after freeing all three,
+  <code>malloc(1000)</code> returns the <em>start</em> of the heap — <code>free</code> coalesced the
+  fragments back into one big block large enough for the request.</p>
+  <table>
+    <tr><th>Symptom</th><th>Likely cause</th></tr>
+    <tr><td>Addresses overlap, or a block clobbers another</td><td>The split math is off — check the <code>rest</code> pointer and the <code>size</code> arithmetic.</td></tr>
+    <tr><td><code>d</code> is a new block, not <code>b</code>'s</td><td><code>free</code> isn't adding the block back to the list, or <code>malloc</code> isn't searching it.</td></tr>
+    <tr><td><code>malloc(1000)</code> fails or isn't at the start</td><td>Coalescing isn't merging neighbours — re-check the adjacency test in <code>free</code>.</td></tr>
+    <tr><td>A crash / garbage pointer</td><td>Header arithmetic (<code>HDR</code>, <code>+ HDR</code>) or alignment is wrong.</td></tr>
+  </table>
+
+  <div class="box bigos">
+    <span class="tag">How big OSes do it</span>
+    Real allocators are our idea, scaled and specialized. A C library's <code>malloc</code> (like
+    glibc's) keeps many free lists split by size class ("bins"), grabs raw memory from the OS with
+    <code>brk</code>/<code>mmap</code> as it grows, and uses per-thread arenas so threads rarely block
+    each other. Kernels add <em>slab</em>/<em>slub</em> allocators — pools of same-size objects that
+    never fragment and allocate in O(1) — for the millions of identical structs they churn through.
+    Different structures, same fundamentals: track blocks, split, coalesce, stay thread-safe.
+  </div>
+
+  <hr>
+
+  <h3>Chapter 14 — Takeaways</h3>
+  <ul>
+    <li><strong>Static</strong> memory is decided at build time (simple, predictable);
+    <strong>dynamic</strong> memory (a heap) is requested at run time (flexible, but needs bookkeeping
+    and can fragment).</li>
+    <li>A <strong>bump allocator</strong> is the simplest heap — a pointer that only moves forward — but
+    it can never <code>free</code>.</li>
+    <li>A real allocator puts a small <strong>header</strong> (size + link) on each block and threads
+    the free ones onto a <strong>free list</strong>.</li>
+    <li><code>malloc</code> <strong>first-fits</strong> a free block and <strong>splits</strong> off any
+    excess; <code>free</code> returns the block and <strong>coalesces</strong> it with adjacent free
+    neighbours.</li>
+    <li><strong>Fragmentation</strong> — free space chopped into unusable scraps — is the heap's
+    fundamental hazard; coalescing fights the easy cases.</li>
+    <li>The free list is shared, so <code>malloc</code>/<code>free</code> run inside a
+    <strong>critical section</strong> (Chapter 13).</li>
+  </ul>
+
+  <p class="next">Next up — Chapter 15: <strong>A Command Shell</strong>, our finale — we read input
+  from the serial port, add a GPIO <em>input</em> driver, and build a tiny shell so you can type
+  commands to your OS and watch it respond. Everything we've built, brought together.</p>
+
+  <p class="foot">Learning OS with ESP32 · Chapter 14 of 15 · a living book, written as we build.</p>
 </section>
 
 </div>
